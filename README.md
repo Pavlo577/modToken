@@ -39,3 +39,7 @@ node test/seed.mjs                         # demo data, sent as OTLP
 npm test && bun test && bun run typecheck && bun run build
 ```
 `bash test/gate.sh` runs against `wrangler dev` started without `DEV_EMAIL` (move `.dev.vars` away) and checks the Access gate and that `/v1/*` needs a device token.
+
+## Usage API (`GET /v1/usage`)
+The owner's own token usage as numbers, for a script or another dashboard: `?day=YYYY-MM-DD` (24 hourly points) or `?days=N` (1..31 daily points), `&tz=<minutes, whole hours>`, `&provider=claude|codex|...`.
+Sign in with a **device token** (`x-device-token` or `Authorization: Bearer`), or with a **Google ID token** as `Authorization: Bearer` when the Worker has `GOOGLE_CLIENT_ID` (the OAuth client id(s) of the dashboard's "Sign in with Google", comma separated; a public value): a login reads exactly the usage stored under its own verified email. A browser dashboard on another origin must be listed in `USAGE_ORIGINS` (comma separated `https://host`, CORS); keep a device token on that dashboard's server, never in browser code.

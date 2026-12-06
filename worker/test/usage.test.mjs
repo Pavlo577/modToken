@@ -1,7 +1,8 @@
 // GET /v1/usage: the sums of the hourly buckets as chart points, in the viewer's own clock, numbers only.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { buildUsage, parseUsageQuery, usageGet, usageRange } from '../src/usage.ts'
+import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from 'jose'
+import { buildUsage, googleEmail, parseUsageQuery, usageGet, usageOptions, usageRange } from '../src/usage.ts'
 
 const NOW = Date.parse('2026-12-06T10:30:00Z')
 const row = (h, extra = {}) => ({ h, model: 'claude-opus', provider: 'claude', input: 10, output: 20, cache_read: 100, cache_creation: 5, cost_micros: 1000, turns: 2, ...extra })
@@ -58,4 +59,30 @@ test('usage: a request without a device token is refused, a good one gets number
   assert.ok(!body.includes('SECRET') && !body.includes('example.com'), 'no identity in the answer')
   assert.equal(JSON.parse(body).total.total, 10)
   assert.equal((await usageGet(new Request('https://x/v1/usage?days=99', { headers: { 'x-device-token': 't' } }), { DB: db })).status, 400)
+})
+
+test('usage: a Google ID token is accepted only for our client id, from Google, with a verified email', async () => {
+  const { publicKey, privateKey } = await generateKeyPair('RS256')
+  const keys = createLocalJWKSet({ keys: [{ ...(await exportJWK(publicKey)), kid: 'k1', alg: 'RS256' }] })
+  const sign = (claims = {}, exp = '1h') => new SignJWT({ email: 'Me@Example.com', email_verified: true, ...claims })
+    .setProtectedHeader({ alg: 'RS256', kid: 'k1' }).setIssuer('https://accounts.google.com').setAudience('client-1').setIssuedAt().setExpirationTime(exp).sign(privateKey)
+  assert.equal(await googleEmail(await sign(), 'client-1', keys), 'me@example.com')
+  assert.equal(await googleEmail(await sign(), 'other-client, client-1', keys), 'me@example.com')
+  assert.equal(await googleEmail(await sign(), 'other-client', keys), null) // issued for another app
+  assert.equal(await googleEmail(await sign({ email_verified: false }), 'client-1', keys), null)
+  assert.equal(await googleEmail(await sign({ email: undefined }), 'client-1', keys), null)
+  assert.equal(await googleEmail(await sign({}, Math.floor(Date.now() / 1000) - 600), 'client-1', keys), null) // expired
+  assert.equal(await googleEmail(await new SignJWT({ email: 'a@b.c', email_verified: true }).setProtectedHeader({ alg: 'RS256', kid: 'k1' }).setIssuer('https://evil.example').setAudience('client-1').setExpirationTime('1h').sign(privateKey), 'client-1', keys), null)
+  assert.equal(await googleEmail(await sign(), '', keys), null) // not configured
+})
+
+test('usage: CORS only for the listed origins', async () => {
+  const env = { USAGE_ORIGINS: 'https://dash.example, https://other.example' }
+  const pre = (origin) => usageOptions(new Request('https://x/v1/usage', { method: 'OPTIONS', headers: { origin } }), env)
+  assert.equal(pre('https://dash.example').headers.get('access-control-allow-origin'), 'https://dash.example')
+  assert.equal(pre('https://evil.example').headers.get('access-control-allow-origin'), null)
+  assert.equal(usageOptions(new Request('https://x/v1/usage', { method: 'OPTIONS', headers: { origin: 'https://dash.example' } }), {}).headers.get('access-control-allow-origin'), null)
+  const denied = await usageGet(new Request('https://x/v1/usage', { headers: { origin: 'https://dash.example' } }), { ...env, DB: { prepare: () => ({ bind: () => ({ first: async () => null }) }) } })
+  assert.equal(denied.status, 401)
+  assert.equal(denied.headers.get('access-control-allow-origin'), 'https://dash.example') // the page can read the refusal
 })
