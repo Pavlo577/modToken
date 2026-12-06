@@ -17,7 +17,10 @@
   "vars": {
     "TEAM_DOMAIN": "https://brolafkodev.cloudflareaccess.com",
     // the Access applications whose login is accepted (comma separated): ait.bdev.pp.ua, and the first one that still serves track.bdev.pp.ua
-    "POLICY_AUD": "8cc04182557c86721f8b55a4b257665342ac043eceeecb6d198dbd4245076fef,093672a00c66038093a36f747d866eb508b1d8e4be440a0e5b9a0c91313803a2"
+    "POLICY_AUD": "8cc04182557c86721f8b55a4b257665342ac043eceeecb6d198dbd4245076fef,093672a00c66038093a36f747d866eb508b1d8e4be440a0e5b9a0c91313803a2",
+    // GET /v1/usage: the dashboard's Google sign-in (public client id) and its browser origin (CORS)
+    "GOOGLE_CLIENT_ID": "162824203504-vnp0u100st17i016rmvjqoe6u1dm7gvt.apps.googleusercontent.com",
+    "USAGE_ORIGINS": "https://dock.bdev.pp.ua"
   },
   // Worker Previews (branches other than the production one): own D1 database, own Access audience.
   "previews": {
@@ -29,7 +32,9 @@
       "TEAM_DOMAIN": "https://brolafkodev.cloudflareaccess.com",
       "DEBUG_OTLP": "1", // preview only: keep one MASKED sample of every event kind (otlp_seen.sample); "raw" keeps it unmasked (temporary use only)
       // the Audience tag of the Cloudflare Access application that covers the Preview URLs (same as production here)
-      "POLICY_AUD": "093672a00c66038093a36f747d866eb508b1d8e4be440a0e5b9a0c91313803a2"
+      "POLICY_AUD": "093672a00c66038093a36f747d866eb508b1d8e4be440a0e5b9a0c91313803a2",
+      "GOOGLE_CLIENT_ID": "162824203504-vnp0u100st17i016rmvjqoe6u1dm7gvt.apps.googleusercontent.com",
+      "USAGE_ORIGINS": "https://dock.bdev.pp.ua"
     }
   }
 }
