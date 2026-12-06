@@ -6,6 +6,7 @@ import { $, el, svg } from '../lib/dom.ts'
 import { guessSetup, modtokenCliPs, modtokenCliSh, setupPlan, type Agent, type Place, type Step } from '../lib/setup.ts'
 import type { DeviceRow } from '../lib/types.ts'
 import { fillHistoryDevices, initHistory } from './history.ts'
+import { initReadTokens, loadReadTokens } from './readtokens.ts'
 
 /** Shows the setup steps for a token (a new device's, or a device's new one); set by initDevices. */
 let showSetup: (token: string, device: string, providers?: string[]) => void = () => {}
@@ -241,6 +242,7 @@ export async function loadDevices(): Promise<DeviceRow[]> {
   })
   $('dev-list').replaceChildren(...groups)
   fillHistoryDevices(list)
+  void loadReadTokens()
   return list
 }
 
@@ -282,6 +284,7 @@ function choice<T extends string>(id: string, onChange: (v: T) => void): { get: 
 
 export function initDevices(): void {
   initHistory()
+  initReadTokens()
   let token = '' // the token being set up: shown once, kept only while the page is open so the choice can still change
   let device = ''
   const updatePlaceholder = (): void => {

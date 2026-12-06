@@ -6,6 +6,7 @@ import { json, text } from '../util.ts'
 import type { Ctx, Routes } from './context.ts'
 import { dataRoutes } from './data.ts'
 import { deviceRoutes } from './devices.ts'
+import { readTokenRoutes } from './readtokens.ts'
 import { historyRoutes } from './history.ts'
 import { insightRoutes } from './insights.ts'
 import { modStatsRoutes } from './modstats.ts'
@@ -20,7 +21,7 @@ const prices: Routes = async ({ req, env, url, path }) => {
   return res
 }
 
-const GROUPS: Routes[] = [me, prices, deviceRoutes, historyRoutes, dataRoutes, insightRoutes, modStatsRoutes]
+const GROUPS: Routes[] = [me, readTokenRoutes, prices, deviceRoutes, historyRoutes, dataRoutes, insightRoutes, modStatsRoutes]
 
 export async function admin(req: Request, env: Env, url: URL): Promise<Response> {
   const who = await accessCheck(req, env)

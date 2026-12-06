@@ -295,6 +295,21 @@
       <div id="dev-list" class="dev-groups"></div>
     </div>
 
+    <div class="card" id="read-tokens-card">
+      <div class="card-head" style="margin-bottom:10px">
+        <div>
+          <h2>Токени читання</h2>
+          <p class="sub">Для іншого дашборда чи скрипта: такий токен лише читає твою статистику (<code>GET /v1/usage</code>), нічого не надсилає і не з'являється серед пристроїв та в статистиці. Показується один раз.</p>
+        </div>
+      </div>
+      <form id="read-token-form" class="dev-form">
+        <input id="read-token-name" placeholder="Назва, наприклад dock" maxlength="60" aria-label="Назва токена читання">
+        <button class="primary" type="submit">Створити токен читання</button>
+      </form>
+      <p class="sub" id="read-token-new" role="status"></p>
+      <div id="read-token-list"></div>
+    </div>
+
     <details class="more card">
       <summary><b>Імпорт старої історії з файлів</b> <span class="sub">ручне завантаження логів Claude Code (<code>~/.claude/projects</code>) через браузер</span></summary>
       <p class="sub" style="margin:12px 0">Файли читаються лише в браузері; на сервер йдуть тільки числа, назва моделі та id. Повторний імпорт нічого не дублює (пропущені сесії автоматично відновлюються).</p>

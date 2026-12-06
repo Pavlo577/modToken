@@ -5,7 +5,7 @@
 //   ?days=N                    daily points of the last N local days (1..31), today included
 //   &tz=<minutes>              the viewer's offset from UTC in whole hours (default 0, e.g. 120 for UTC+2); buckets are hourly UTC
 //   &provider=claude|codex|... keep one agent
-// Two ways to sign in: `x-device-token` / `Authorization: Bearer <device token>`, or `Authorization: Bearer <Google ID token>` (a dashboard that
+// Three ways to sign in: a read-only token (`ttr_...`, made in the dashboard, belongs to no device so it is not in the statistics), a device token (both as `x-device-token` / `Authorization: Bearer`), or `Authorization: Bearer <Google ID token>` (a dashboard that
 // signs its users in with Google, `GOOGLE_CLIENT_ID`). A Google login reads exactly the usage stored under its own verified email, nothing else.
 // A browser on another origin needs that origin in `USAGE_ORIGINS` (CORS).
 // With neither `day` nor `days` it answers like `?day=<today>`.
@@ -13,6 +13,7 @@ import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from 'jose'
 import { hourOf } from './buckets.ts'
 import type { Env } from './env.ts'
 import { authDevice } from './otlp-ingest.ts'
+import { isReadToken, readTokenOwner } from './readtokens.ts'
 
 const DAY_MS = 86_400_000
 const MAX_DAYS = 31
@@ -136,6 +137,8 @@ export const usageOptions = (req: Request, env: Env): Response => new Response(n
 async function ownerOf(req: Request, env: Env): Promise<string | null> {
   const bearer = /^Bearer\s+(.+)$/i.exec(req.headers.get('authorization') ?? '')?.[1] ?? ''
   if (env.GOOGLE_CLIENT_ID && bearer.split('.').length === 3) return googleEmail(bearer, env.GOOGLE_CLIENT_ID) // a JWT; device tokens have no dots
+  const token = req.headers.get('x-device-token') ?? bearer
+  if (isReadToken(token)) return readTokenOwner(env, token) // a read-only token (ttr_...): belongs to no device
   return (await authDevice(req, env))?.user_email ?? null
 }
 
