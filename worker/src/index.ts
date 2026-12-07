@@ -8,15 +8,18 @@ import { deviceImport } from './import.ts'
 import { limitsIngest } from './limits.ts'
 import { runMaintenance } from './maintenance.ts'
 import { pluginLogIngest } from './pluginlog.ts'
+import { dockFetch, isDockHost } from './dock.ts'
 import { usageGet, usageOptions } from './usage.ts'
 import { text } from './util.ts'
 
 export type { Env }
 export { Live } from './live-object.ts' // the Durable Object behind the dashboard's live updates
+export { DockState } from './dock-object.ts' // the Durable Object behind the dock's live files
 
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {
     const url = new URL(req.url)
+    if (isDockHost(req, env)) return dockFetch(req, env) // the dock's own host: only the dock, nothing of the tracker
     // OpenTelemetry (OTLP/HTTP, JSON): docs/OTLP.md
     if (url.pathname === '/v1/logs' && req.method === 'POST') return otlpLogs(req, env)
     if ((url.pathname === '/v1/metrics' || url.pathname === '/v1/traces') && req.method === 'POST') return otlpIgnored(req, env)

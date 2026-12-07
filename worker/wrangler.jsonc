@@ -6,8 +6,8 @@
   "assets": { "directory": "./public", "binding": "ASSETS" },
   "triggers": { "crons": ["0 * * * *"] },
   // the dashboard's live updates (src/live.ts): one Durable Object per user, SQLite-backed (the free plan's kind)
-  "durable_objects": { "bindings": [{ "name": "LIVE", "class_name": "Live" }] },
-  "migrations": [{ "tag": "live-v1", "new_sqlite_classes": ["Live"] }],
+  "durable_objects": { "bindings": [{ "name": "LIVE", "class_name": "Live" }, { "name": "DOCK_STATE", "class_name": "DockState" }] },
+  "migrations": [{ "tag": "live-v1", "new_sqlite_classes": ["Live"] }, { "tag": "dock-v1", "new_sqlite_classes": ["DockState"] }],
   "d1_databases": [
     // production: a database of its own (schema.sql). The older databases (modtoken, modtoken-solo, modtoken-events) are kept as an archive to merge from.
     { "binding": "DB", "database_name": "modtoken-prod", "database_id": "c7f9163b-b1d8-4cea-865d-d256c73dd97f" },
@@ -20,7 +20,9 @@
     "POLICY_AUD": "8cc04182557c86721f8b55a4b257665342ac043eceeecb6d198dbd4245076fef,093672a00c66038093a36f747d866eb508b1d8e4be440a0e5b9a0c91313803a2",
     // GET /v1/usage: the dashboard's Google sign-in (public client id) and its browser origin (CORS)
     "GOOGLE_CLIENT_ID": "162824203504-vnp0u100st17i016rmvjqoe6u1dm7gvt.apps.googleusercontent.com",
-    "USAGE_ORIGINS": "https://dock.bdev.pp.ua"
+    "USAGE_ORIGINS": "https://dock.bdev.pp.ua",
+    // the dock page (src/dock.ts) is served on this host, a second custom domain of this Worker; its write token is the secret DOCK_INGEST_TOKEN
+    "DOCK_HOST": "dock.bdev.pp.ua"
   },
   // Worker Previews (branches other than the production one): own D1 database, own Access audience.
   "previews": {
