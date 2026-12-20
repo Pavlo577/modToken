@@ -1,5 +1,7 @@
 # Token Tracker activity hook for Antigravity CLI on Windows (PowerShell): SessionStart, PreInvocation, Stop.
-# Reads only conversationId and workspacePaths (locally, for git origin remote only) from stdin; never lastUserInput or transcriptPath.
+# Stop also sends the token counts of each model call to POST /v1/logs (headless `agy -p` never runs statusLine). From each
+# transcript line only step_index, created_at, model, input_tokens, cache_read_tokens and output_tokens are kept.
+# Reads only conversationId, workspacePaths (locally, for git origin remote only) and transcriptPath from stdin; never lastUserInput.
 param([string]$EventName = '')
 $ErrorActionPreference = 'Stop'
 
@@ -96,25 +98,61 @@ try {
       $mode = try { [string](Call-Api $site $tok '/v1/config' $null).project } catch { 'config_failed' }
       $proj, $note = Get-Project $hook.workspacePaths $mode
     }
-    $stateOut = @{ started_at = $started; project = $proj; project_note = $note; sent = $true; turn_seq = if ($st.turn_seq) { [int]$st.turn_seq } else { 0 }; last_end = $st.last_end }
+    $stateOut = @{ started_at = $started; project = $proj; project_note = $note; sent = $true; turn_seq = if ($st.turn_seq) { [int]$st.turn_seq } else { 0 }; last_end = $st.last_end; usage_step = $st.usage_step }
     Save-Json $stPath $stateOut
     Call-Api $site $tok '/v1/activity' @{ provider = 'antigravity'; session = @{ id = $sid; started_at = $started; project = $proj; project_note = $note } } | Out-Null
   } elseif ($EventName -eq 'PreInvocation') {
     if (-not $st.turn) {
-      $seq = (if ($st.turn_seq) { [int]$st.turn_seq } else { 0 }) + 1
+      $seq = $(if ($st.turn_seq) { [int]$st.turn_seq } else { 0 }) + 1
       $think = if ($st.last_end) { [Math]::Max(0, [int64]([DateTimeOffset]::Parse($at) - [DateTimeOffset]::Parse([string]$st.last_end)).TotalMilliseconds) } else { $null }
       $turn = @{ id = "$($sid.Substring(0, [Math]::Min(36, $sid.Length)))-t$seq-$([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())"; start = $at; think_ms = $think }
-      Save-Json $stPath @{ started_at = $started; project = $st.project; project_note = $st.project_note; sent = [bool]$st.sent; turn_seq = $seq; turn = $turn; last_end = $st.last_end }
+      Save-Json $stPath @{ started_at = $started; project = $st.project; project_note = $st.project_note; sent = [bool]$st.sent; turn_seq = $seq; turn = $turn; last_end = $st.last_end; usage_step = $st.usage_step }
     }
   } elseif ($EventName -eq 'Stop') {
+    $usageStep = if ($null -ne $st.usage_step) { [int]$st.usage_step } else { -1 }
+    $path = [string]$hook.transcriptPath
+    if (-not $path -or -not (Test-Path -PathType Leaf $path)) { $path = Join-Path $cliDir "brain\$sid\.system_generated\logs\transcript.jsonl" }
+    $usage = @()
+    if (Test-Path -PathType Leaf $path) {
+      foreach ($line in (Get-Content -Encoding UTF8 $path)) {
+        if (-not $line.Contains('_tokens"')) { continue }
+        try { $r = $line | ConvertFrom-Json } catch { continue }
+        if ($null -eq $r.step_index) { continue }
+        $inp = [Math]::Max(0, [int64]$r.input_tokens); $read = [Math]::Max(0, [int64]$r.cache_read_tokens); $outp = [Math]::Max(0, [int64]$r.output_tokens)
+        if (-not ($inp -or $read -or $outp)) { continue }
+        $model = if ([string]$r.model -cmatch '^[a-z0-9._-]{1,100}$') { [string]$r.model } else { 'unknown' }
+        $usage += @{ step = [int]$r.step_index; at = $r.created_at; model = $model; input = $inp; read = $read; output = $outp }
+      }
+    }
+    $sl = Load-Json (Join-Path $stateDir "$sid.json")
+    # statusline.ps1 sends the tokens of a conversation it has a seq for.
+    $new = if (-not $sl.seq) { @($usage | Where-Object { $_.step -gt $usageStep }) } else { @() }
+    if ($new.Count -gt 0) {
+      try {
+        $promptId = if ($st.turn -and $st.turn.id) { [string]$st.turn.id } else { "$($sid.Substring(0, [Math]::Min(36, $sid.Length)))-t0" }
+        $records = @(foreach ($u in $new) {
+          $when = try { [DateTimeOffset]([datetime]$u.at).ToUniversalTime() } catch { [DateTimeOffset]::UtcNow }
+          $attrs = @()
+          foreach ($p in @(@('event.name', 'antigravity.api_request'), @('session.id', $sid), @('prompt.id', $promptId), @('request_id', "${sid}:t:$($u.step)"), @('model', $u.model), @('query_source', 'repl_main_thread'))) { $attrs += @{ key = $p[0]; value = @{ stringValue = $p[1] } } }
+          foreach ($p in @(@('input_tokens', $u.input), @('output_tokens', $u.output), @('cache_read_tokens', $u.read), @('cache_creation_tokens', 0))) { $attrs += @{ key = $p[0]; value = @{ intValue = [string]$p[1] } } }
+          @{ timeUnixNano = [string]($when.ToUnixTimeMilliseconds() * 1000000); attributes = $attrs }
+        })
+        $logs = @{ resourceLogs = @(@{ resource = @{ attributes = @(@{ key = 'service.name'; value = @{ stringValue = 'antigravity-cli' } }) }; scopeLogs = @(@{ logRecords = $records }) }) }
+        $json = $logs | ConvertTo-Json -Depth 12 -Compress
+        Invoke-RestMethod -Uri ($site + '/v1/logs') -Method Post -ContentType 'application/json' -Headers @{ 'x-device-token' = $tok; 'user-agent' = 'modToken-antigravity/1.0' } -Body $json -TimeoutSec 5 | Out-Null
+        $usageStep = $new[-1].step
+      } catch {}
+    }
+    $keep = @{ started_at = $started; project = $st.project; project_note = $st.project_note; sent = [bool]$st.sent; turn_seq = if ($st.turn_seq) { [int]$st.turn_seq } else { 0 }; last_end = $st.last_end; turn = $st.turn; usage_step = $usageStep }
+    Save-Json $stPath $keep
     if ($st.turn -and $st.turn.start) {
-      $sl = Load-Json (Join-Path $stateDir "$sid.json")
       $ctx = $sl.last_context
+      $ctxTokens = if ($ctx -and $null -ne $ctx.tokens) { $ctx.tokens } elseif ($usage.Count -gt 0) { $usage[-1].input + $usage[-1].read } else { $null }
       $wall = [Math]::Max(0, [int64]([DateTimeOffset]::Parse($at) - [DateTimeOffset]::Parse([string]$st.turn.start)).TotalMilliseconds)
-      $row = @{ id = [string]$st.turn.id; session = $sid; ts = [string]$st.turn.start; wall_ms = $wall; think_ms = $st.turn.think_ms; outcome = 'answer'; context_tokens = if ($ctx) { $ctx.tokens } else { $null }; context_window = if ($ctx) { $ctx.window } else { $null }; context_pct = if ($ctx) { $ctx.pct } else { $null } }
+      $row = @{ id = [string]$st.turn.id; session = $sid; ts = [string]$st.turn.start; wall_ms = $wall; think_ms = $st.turn.think_ms; outcome = 'answer'; context_tokens = $ctxTokens; context_window = if ($ctx) { $ctx.window } else { $null }; context_pct = if ($ctx) { $ctx.pct } else { $null } }
       $body = @{ provider = 'antigravity'; turns = @($row) }
       if (-not $st.sent) { $body.session = @{ id = $sid; started_at = $started; project = $st.project; project_note = $st.project_note } }
-      Save-Json $stPath @{ started_at = $started; project = $st.project; project_note = $st.project_note; sent = $true; turn_seq = if ($st.turn_seq) { [int]$st.turn_seq } else { 0 }; last_end = $at }
+      Save-Json $stPath @{ started_at = $started; project = $st.project; project_note = $st.project_note; sent = $true; turn_seq = if ($st.turn_seq) { [int]$st.turn_seq } else { 0 }; last_end = $at; usage_step = $usageStep }
       Call-Api $site $tok '/v1/activity' $body | Out-Null
       $q = Load-Json (Join-Path $data 'queue.json')
       if (($q.records -and @($q.records).Count -gt 0) -or $q.limits) {

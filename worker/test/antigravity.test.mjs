@@ -397,3 +397,36 @@ test('antigravity statusline: preserves individual model pools alongside five_ho
     assert.equal(kinds.find(l => l.kind === 'gemini_4_argon_weekly')?.percentUsed, 10)
   } finally { srv.close() }
 })
+
+test('antigravity activity: headless Stop sends transcript token counts once and never its text', async () => {
+  const srv = await site()
+  try {
+    const { root, env } = agyEnv(srv.origin)
+    const id = 'headless-1'
+    const transcriptPath = join(root, 'transcript.jsonl')
+    writeFileSync(transcriptPath, [
+      { step_index: 0, type: 'USER_INPUT', content: 'SECRET PROMPT "input_tokens": 999' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-12-20T12:54:41Z', model: 'gemini-4-neon-medium', input_tokens: 100, output_tokens: 20, content: 'SECRET ANSWER', thinking: 'SECRET THOUGHT' },
+      { step_index: 3, type: 'PLANNER_RESPONSE', created_at: '2026-12-20T12:54:51Z', model: 'gemini-4-hydrogen-medium', input_tokens: 30, cache_read_tokens: 110, output_tokens: 5 },
+    ].map(r => JSON.stringify(r)).join('\n'))
+    const hook = JSON.stringify({ conversationId: id, transcriptPath, lastUserInput: 'SECRET INPUT' })
+
+    // No PreInvocation state: tokens are still sent
+    assert.equal((await runPy(ACTIVITY, ['Stop'], env, hook)).out, '{}\n')
+    await runPy(ACTIVITY, ['PreInvocation'], env, hook)
+    await runPy(ACTIVITY, ['Stop'], env, hook)
+
+    const logs = srv.got.filter(x => x.url === '/v1/logs')
+    assert.equal(logs.length, 1, 'the same steps are not sent twice')
+    const { calls } = parseOtlpLogs(JSON.parse(logs[0].body))
+    assert.deepEqual(calls.map(c => [c.call_id, c.model, c.input_tokens, c.cache_read_tokens, c.output_tokens]), [
+      [`${id}:t:1`, 'gemini-4-neon-medium', 100, 0, 20],
+      [`${id}:t:3`, 'gemini-4-hydrogen-medium', 30, 110, 5],
+    ])
+    const turn = JSON.parse(srv.got.find(x => x.url === '/v1/activity').body).turns[0]
+    assert.equal(turn.context_tokens, 140)
+    assert.equal(JSON.stringify(srv.got).includes('SECRET'), false)
+  } finally {
+    srv.close()
+  }
+})

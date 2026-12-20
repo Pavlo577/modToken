@@ -61,3 +61,7 @@
   - Додано поширення виявленого імені ПК (`KOTUS` на Windows, `brolafkodev` на Linux) на всі сусідні автоназви тієї ж ОС (`codex-windows` → `codex-KOTUS`, `antigravity-windows` → `antigravity-KOTUS`), автоназву на `POST /v1/logs` (`otlp-ingest.ts`), збереження окремих токенів кожного агента при `modtoken update` та виправлено однорядкове відображення команд у картці `modtoken` і вирівнювання форми «Додати пристрій».
   - Додано передачу заголовка `x-device-host` у всі хуки Claude (`worker/mods/token-tracker/hooks/register.ts` із читанням `/etc/hostname` та фолбеком `hostname` на Linux/macOS), Codex (`worker/mods/codex-tracker/hooks/activity.{py,ps1}`, `limits.{py,ps1}`) та Antigravity (`worker/mods/antigravity-tracker/hooks/activity.{py,ps1}`, `statusline.{py,ps1}`).
   - Додано серверну синхронізацію окремих токенів агентів `syncAgentDevice` (`GET /v1/config?sync=1&agent=...&host=...&os=...`), читання інтерактивного вводу з `/dev/tty` при запуску `curl ... | bash`, постійний цикл меню в `modtoken.sh` і `modtoken.ps1` (вихід лише за `0`) та переведено всі `.ps1`-скрипти на чистий 7-бітний ASCII з `\uXXXX`-декодером `U`, щоб Windows PowerShell 5.1 ніколи не інтерпретував байти кирилиці UTF-8 як лапки Windows-1252.
+
+## 2026-12-20
+
+- [x] Виправлено облік токенів headless `agy -p` (плагін Antigravity `1.1.3`), деталі в `bugs.md`. Встановлено локально в `~/.gemini/config/plugins/token-tracker`. Інші машини отримають після деплою (`main`) і повторного запуску інсталятора.

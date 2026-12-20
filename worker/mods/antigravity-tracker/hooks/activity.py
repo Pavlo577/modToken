@@ -3,8 +3,11 @@
 # One script for three hooks, selected by argv[1]:
 # - SessionStart: session start + repository (owner/name or h:<sha256[:12]>) per GET /v1/config (off | name | hash); cwd is never sent.
 # - PreInvocation: marks the start of a turn (time + think_ms since previous Stop) so statusline.py can attach the same prompt.id.
-# - Stop: ends the turn with wall_ms, think_ms, and context fill from statusline.py's state file.
-# Reads ONLY conversationId, workspacePaths (used locally for git remote only) and modelName from stdin; never lastUserInput or transcriptPath.
+# - Stop: ends the turn with wall_ms, think_ms, context fill, and sends the token counts of each model call to POST /v1/logs.
+#   Headless `agy -p` never runs statusLine, so the session transcript is the only place those counts exist. From each transcript
+#   line only step_index, created_at, model, input_tokens, cache_read_tokens and output_tokens are kept; text is never read out of it.
+#   A conversation whose tokens statusline.py already sent is skipped, so nothing is counted twice.
+# Reads ONLY conversationId, workspacePaths (used locally for git remote only) and transcriptPath from stdin; never lastUserInput.
 # Always prints `{}` to stdout and exits 0 so Antigravity is never blocked.
 import hashlib, json, os, re, socket, subprocess, sys, tempfile, time, urllib.request
 from datetime import datetime, timezone
@@ -164,6 +167,70 @@ def project(paths, mode):
     return 'h:' + hashlib.sha256((remote or root).encode()).hexdigest()[:12], None
 
 
+def count(v):
+    return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 else 0
+
+
+def transcript_usage(path):
+    out = []
+    try:
+        with open(path, encoding='utf-8', errors='replace') as f:
+            for line in f:
+                if '_tokens"' not in line:
+                    continue
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(r, dict) or not isinstance(r.get('step_index'), int):
+                    continue
+                inp, read, outp = count(r.get('input_tokens')), count(r.get('cache_read_tokens')), count(r.get('output_tokens'))
+                if not (inp or read or outp):
+                    continue
+                model = r.get('model') if isinstance(r.get('model'), str) else ''
+                out.append({
+                    'step': r['step_index'],
+                    'at': r.get('created_at'),
+                    'model': model if re.match(r'^[a-z0-9._-]{1,100}$', model) else 'unknown',
+                    'input': inp, 'read': read, 'output': outp,
+                })
+    except OSError:
+        pass
+    return out
+
+
+def usage_record(session, prompt_id, u):
+    try:
+        t = datetime.fromisoformat(u['at'].replace('Z', '+00:00')).timestamp()
+    except (ValueError, TypeError, AttributeError):
+        t = time.time()
+    s = lambda k, v: {'key': k, 'value': {'stringValue': v}}
+    n = lambda k, v: {'key': k, 'value': {'intValue': str(v)}}
+    version = plugin_version()
+    return {'timeUnixNano': str(int(t * 1000) * 1_000_000), 'attributes': [
+        s('event.name', 'antigravity.api_request'), s('session.id', session), s('prompt.id', prompt_id),
+        s('request_id', f"{session}:t:{u['step']}"), s('model', u['model']),
+        n('input_tokens', u['input']), n('output_tokens', u['output']),
+        n('cache_read_tokens', u['read']), n('cache_creation_tokens', 0),
+        s('query_source', 'repl_main_thread'), *([s('service.version', version)] if version else []),
+    ]}
+
+
+def send_usage(site, token, session, prompt_id, usage, st_path, state):
+    if 'seq' in load_json(os.path.join(STATE_DIR, session + '.json')):
+        return  # statusline.py sends this conversation's tokens
+    last = state.get('usage_step') if isinstance(state.get('usage_step'), int) else -1
+    new = [u for u in usage if u['step'] > last]
+    for i in range(0, len(new), 500):
+        batch = new[i:i + 500]
+        call(site, token, '/v1/logs', {'resourceLogs': [{
+            'resource': {'attributes': [{'key': 'service.name', 'value': {'stringValue': 'antigravity-cli'}}]},
+            'scopeLogs': [{'logRecords': [usage_record(session, prompt_id, u) for u in batch]}],
+        }]})
+        state['usage_step'] = batch[-1]['step']
+        save_json(st_path, state)
+
+
 def main():
     event = sys.argv[1] if len(sys.argv) > 1 else ''
     if event not in ('SessionStart', 'PreInvocation', 'Stop'):
@@ -220,13 +287,25 @@ def main():
                 save_json(st_path, state)
         elif event == 'Stop':
             turn = state.pop('turn', None)
-            if not isinstance(turn, dict) or not turn.get('start'):
+            turn = turn if isinstance(turn, dict) else {}
+            path = hook.get('transcriptPath')
+            if not isinstance(path, str) or not os.path.isfile(path):
+                path = os.path.join(CLI_DIR, 'brain', session, '.system_generated', 'logs', 'transcript.jsonl')
+            usage = transcript_usage(path)
+            try:
+                send_usage(site, token, session, turn.get('id') or f'{session[:36]}-t0', usage, st_path, state)
+            except Exception as e:
+                report_error(site, token, e)  # the turn is still recorded; unsent steps go with the next Stop
+            if not turn.get('start'):
+                save_json(st_path, state)
                 return
             sl = load_json(os.path.join(STATE_DIR, session + '.json'))
             ctx = sl.get('last_context') if isinstance(sl.get('last_context'), dict) else {}
             tokens = ctx.get('tokens') if isinstance(ctx.get('tokens'), int) else None
             window = ctx.get('window') if isinstance(ctx.get('window'), int) else None
             pct = ctx.get('pct') if isinstance(ctx.get('pct'), (int, float)) else None
+            if tokens is None and usage:
+                tokens = usage[-1]['input'] + usage[-1]['read']
             row = {
                 'id': turn['id'],
                 'session': session,

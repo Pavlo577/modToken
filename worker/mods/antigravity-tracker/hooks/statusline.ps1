@@ -200,7 +200,9 @@ try {
     $lastCuSig = if ($st.last_cu_sig) { [string]$st.last_cu_sig } else { '' }
     $lastCallMs = if ($st.last_call_ms) { [int64]$st.last_call_ms } else { 0 }
 
-    if ($dIn -gt 0 -or $dOut -gt 0) {
+    $hookState = Load-Json (Join-Path $actDir "$sid.json")
+    $hookSends = $null -ne $hookState.usage_step -and -not $seq  # activity.ps1 already sent this conversation's tokens
+    if (($dIn -gt 0 -or $dOut -gt 0) -and -not $hookSends) {
       $cuSig = if ($cu) { $cu | ConvertTo-Json -Compress } else { '' }
       $cRead = 0; $cWrite = 0
       if ($cu -and $cuSig -ne $lastCuSig) {
@@ -238,9 +240,9 @@ try {
     }
 
     $ctxTok = if ($cu) {
-      (if ($cu.input_tokens -ge 0) { [int64]$cu.input_tokens } else { 0 }) +
-      (if ($cu.cache_read_input_tokens -ge 0) { [int64]$cu.cache_read_input_tokens } else { 0 }) +
-      (if ($cu.cache_creation_input_tokens -ge 0) { [int64]$cu.cache_creation_input_tokens } else { 0 })
+      $(if ($cu.input_tokens -ge 0) { [int64]$cu.input_tokens } else { 0 }) +
+      $(if ($cu.cache_read_input_tokens -ge 0) { [int64]$cu.cache_read_input_tokens } else { 0 }) +
+      $(if ($cu.cache_creation_input_tokens -ge 0) { [int64]$cu.cache_creation_input_tokens } else { 0 })
     } else { $null }
     $ctxObj = @{ tokens = $ctxTok; window = if ($cwSize -gt 0) { $cwSize } else { $null }; pct = if ($cw -and $null -ne $cw.used_percentage) { [double]$cw.used_percentage } else { $null } }
     Save-Json $stPath @{ seq = $seq; total_input = $totalIn; total_output = $totalOut; cost_usd = $costTotal; subagent_usd = $costSub; last_cu_sig = $lastCuSig; last_call_ms = $lastCallMs; last_context = $ctxObj }

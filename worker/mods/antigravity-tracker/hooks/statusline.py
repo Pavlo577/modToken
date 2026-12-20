@@ -464,7 +464,8 @@ def main():
         delta_in_total = total_in - prev_in
         delta_out = total_out - prev_out
 
-        if delta_in_total > 0 or delta_out > 0:
+        hook_sends = 'usage_step' in load_json(os.path.join(ACT_DIR, session_id + '.json')) and 'seq' not in st
+        if (delta_in_total > 0 or delta_out > 0) and not hook_sends:
             cu_sig = json.dumps(cu, sort_keys=True) if cu else ''
             cache_read = 0
             cache_write = 0

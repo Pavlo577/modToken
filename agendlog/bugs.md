@@ -32,3 +32,14 @@
 - [x] **Збій запуску PowerShell-інсталяторів на Windows через `irm` + `[scriptblock]::Create(...)` (`# : The term '#' is not recognized...`)**
   - **Причина:** `worker/scripts/install.ps1`, `install-codex.ps1` та `install-antigravity.ps1` мали початковий UTF-8 BOM (`0xEF 0xBB 0xBF`), який у Windows PowerShell 5.1 потрапляє до `[scriptblock]::Create((irm ...))` на початок першого рядка, ламаючи коментар `# ...` та блок `param(...)`. Крім того, `install.ps1` використовував `Set-Content -Encoding utf8` (пише BOM у JSON).
   - **Виправлення:** прибрано UTF-8 BOM з усіх трьох `worker/scripts/*.ps1`, у `install.ps1` запис JSON переведено на `[System.IO.File]::WriteAllText(..., UTF8Encoding $false)` і читання `-Encoding UTF8`, додано регресійний тест у `worker/test/setup.test.mjs`.
+
+## 2026-12-20 — Токени `agy -p` (headless, запуск з оркестратора) не писалися
+
+- [x] **Симптом:** ходи й сесії є, токенів немає, хоча статус каже, що все налаштовано.
+- **Причина:** єдиним джерелом токенів був `statusLine`, а в print mode `agy` його не викликає.
+- **Виправлення (плагін `1.1.3`):** хук `Stop` (`activity.py` / `.ps1`) читає з transcript сесії лише `step_index`, `created_at`, `model`, `input_tokens`, `cache_read_tokens`, `output_tokens` і шле їх у `/v1/logs`. Сесії, чиї токени вже надіслав `statusLine`, пропускаються (без подвійного обліку). Перевірено тестом і справжнім `agy -p` на Linux.
+- [x] Попутно: в `activity.ps1` і `statusline.ps1` конструкція `(if ...)` ламала хук у PowerShell; замінено на `$(if ...)`.
+- [ ] Windows-варіант не запускався (немає `pwsh` на цій машині).
+- [x] 2026-12-20: минулі сесії з домашнього сервера дозавантажені (31 сесія, 761 виклик) тим самим кодом, що й хук `Stop`.
+- [ ] Можливе подвоєння за 2026-11-21…27: якщо тоді інтерактивний `statusLine` уже слав токени (`call_id` з `:sl:`), локальні позначки про це вже видалені. Перевірити в `otlp_calls` прод-бази (з цієї машини доступу немає).
+- [ ] Чи викликається `Stop` для subagent-розмов `agy` — не перевірено.
