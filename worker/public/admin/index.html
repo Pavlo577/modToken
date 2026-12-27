@@ -221,74 +221,73 @@
 
 
   <section id="tab-devices" class="tab hide">
-    <div class="grid cols2 dev-top-grid">
-      <div class="card">
-        <div class="card-head" style="margin-bottom:10px">
-          <div>
-            <h2>Додати пристрій</h2>
-            <p class="sub">Обери агента й середовище та натисни «Створити токен» — назва підтягнеться з комп'ютера автоматично.</p>
-          </div>
+    <div class="card modtoken-card">
+      <div class="card-head" style="margin-bottom:10px">
+        <div>
+          <h2>Консольна програма <code>modtoken</code></h2>
+          <p class="sub">Єдине меню в терміналі або PowerShell: сама знаходить уже введений токен на ПК, підключає й оновлює всі плагіни та OTLP, а токени для агентів видає автоматично.</p>
         </div>
-        <div class="setup-pick" id="setup-pick">
-          <div class="pick"><span class="sub">Агент</span><div class="seg" id="setup-agent" role="group" aria-label="Агент"><button type="button" data-v="claude" aria-pressed="true">Claude Code</button><button type="button" data-v="codex" aria-pressed="false">Codex</button><button type="button" data-v="antigravity" aria-pressed="false">Antigravity</button></div></div>
-          <div class="pick"><span class="sub">Де працює</span><div class="seg" id="setup-place" role="group" aria-label="Де працює"><button type="button" data-v="windows" aria-pressed="false">Windows</button><button type="button" data-v="linux" aria-pressed="true">Ubuntu / macOS</button><button type="button" data-v="cloud" aria-pressed="false">Хмара</button></div></div>
-        </div>
-        <form id="new-device" class="dev-form">
-          <input id="dev-name" placeholder="Назва (необов'язково — авто з ПК)" maxlength="60">
-          <div class="dev-form-row">
-            <select id="dev-project" aria-label="Проєкт у статистиці" title="Що мод token-tracker може надсилати про репозиторій сесії">
-              <option value="off">Проєкт: не надсилати</option><option value="name">Проєкт: назва репо</option><option value="hash">Проєкт: хеш</option>
-            </select>
-            <button class="primary" type="submit">Створити токен</button>
-          </div>
-        </form>
-        <div id="setup-box" class="setup-result hide">
-          <p class="sub" id="setup-for" style="margin:0 0 8px"></p>
-          <div id="setup-steps"></div>
-          <div class="setup-foot">
-            <button type="button" class="sm-btn" id="setup-manual-btn">Встановити вручну</button>
-            <span class="note" style="margin:0">Токен показується один раз.</span>
-          </div>
-          <div id="setup-manual" class="hide"></div>
+        <button type="button" class="sm-btn" id="add-manual-btn">+ Додати вручну</button>
+      </div>
+      <div class="mt-block">
+        <span class="sub"><b>Windows</b> (PowerShell)</span>
+        <div class="snip-row">
+          <pre class="snip mt-snip" id="mt-cmd-win"></pre>
+          <button type="button" class="icon-btn primary" id="copy-mt-win" data-tip="Копіювати команду для Windows" aria-label="Копіювати для Windows"></button>
         </div>
       </div>
+      <div class="mt-block">
+        <span class="sub"><b>Linux / macOS</b> (Термінал)</span>
+        <div class="snip-row">
+          <pre class="snip mt-snip" id="mt-cmd-sh"></pre>
+          <button type="button" class="icon-btn" id="copy-mt-sh" data-tip="Копіювати команду для Linux / macOS" aria-label="Копіювати для Linux / macOS"></button>
+        </div>
+      </div>
+      <div class="mt-quick">
+        <span class="sub">Швидкі команди в терміналі (натисни, щоб скопіювати):</span>
+        <div class="mt-pills">
+          <button type="button" class="sm-btn pill-copy" data-copy="modtoken" data-tip="Копіювати: відкрити меню"><code>modtoken</code> меню</button>
+          <button type="button" class="sm-btn pill-copy" data-copy="modtoken update" data-tip="Копіювати: оновити всі плагіни та OTLP"><code>modtoken update</code> оновити</button>
+          <button type="button" class="sm-btn pill-copy" data-copy="modtoken doctor" data-tip="Копіювати: перевірити зв'язок і хуки"><code>modtoken doctor</code> діагностика</button>
+        </div>
+      </div>
+    </div>
 
-      <div class="card modtoken-card">
-        <div class="card-head" style="margin-bottom:10px">
-          <div>
-            <h2>Консольна програма <code>modtoken</code></h2>
-            <p class="sub">Єдине меню в терміналі або PowerShell: сама знаходить уже введений токен на ПК, підключає й оновлює всі плагіни та OTLP.</p>
-          </div>
+    <div class="card hide" id="add-card">
+      <div class="card-head" style="margin-bottom:10px">
+        <div>
+          <h2>Додати вручну</h2>
+          <p class="sub">Звичайно досить <code>modtoken</code> вище. Тут: створи токен (назва підтягнеться з комп'ютера автоматично) і виконай команду, або після створення натисни «Встановити вручну» для повністю ручного налаштування.</p>
         </div>
-        <div class="mt-block">
-          <span class="sub"><b>Windows</b> (PowerShell)</span>
-          <div class="snip-row">
-            <pre class="snip mt-snip" id="mt-cmd-win"></pre>
-            <button type="button" class="icon-btn primary" id="copy-mt-win" data-tip="Копіювати команду для Windows" aria-label="Копіювати для Windows"></button>
-          </div>
+      </div>
+      <div class="setup-pick" id="setup-pick">
+        <div class="pick"><span class="sub">Агент</span><div class="seg" id="setup-agent" role="group" aria-label="Агент"><button type="button" data-v="claude" aria-pressed="true">Claude Code</button><button type="button" data-v="codex" aria-pressed="false">Codex</button><button type="button" data-v="antigravity" aria-pressed="false">Antigravity</button></div></div>
+        <div class="pick"><span class="sub">Де працює</span><div class="seg" id="setup-place" role="group" aria-label="Де працює"><button type="button" data-v="windows" aria-pressed="false">Windows</button><button type="button" data-v="linux" aria-pressed="true">Ubuntu / macOS</button><button type="button" data-v="cloud" aria-pressed="false">Хмара</button></div></div>
+      </div>
+      <form id="new-device" class="dev-form">
+        <input id="dev-name" placeholder="Назва (необов'язково — авто з ПК)" maxlength="60">
+        <div class="dev-form-row">
+          <select id="dev-project" aria-label="Проєкт у статистиці" title="Що мод token-tracker може надсилати про репозиторій сесії">
+            <option value="off">Проєкт: не надсилати</option><option value="name">Проєкт: назва репо</option><option value="hash">Проєкт: хеш</option>
+          </select>
+          <button class="primary" type="submit">Створити токен</button>
         </div>
-        <div class="mt-block">
-          <span class="sub"><b>Linux / macOS</b> (Термінал)</span>
-          <div class="snip-row">
-            <pre class="snip mt-snip" id="mt-cmd-sh"></pre>
-            <button type="button" class="icon-btn" id="copy-mt-sh" data-tip="Копіювати команду для Linux / macOS" aria-label="Копіювати для Linux / macOS"></button>
-          </div>
+      </form>
+      <div id="setup-box" class="setup-result hide">
+        <p class="sub" id="setup-for" style="margin:0 0 8px"></p>
+        <div id="setup-steps"></div>
+        <div class="setup-foot">
+          <button type="button" class="sm-btn" id="setup-manual-btn">Встановити вручну</button>
+          <span class="note" style="margin:0">Токен показується один раз.</span>
         </div>
-        <div class="mt-quick">
-          <span class="sub">Швидкі команди в терміналі (натисни, щоб скопіювати):</span>
-          <div class="mt-pills">
-            <button type="button" class="sm-btn pill-copy" data-copy="modtoken" data-tip="Копіювати: відкрити меню"><code>modtoken</code> меню</button>
-            <button type="button" class="sm-btn pill-copy" data-copy="modtoken update" data-tip="Копіювати: оновити всі плагіни та OTLP"><code>modtoken update</code> оновити</button>
-            <button type="button" class="sm-btn pill-copy" data-copy="modtoken doctor" data-tip="Копіювати: перевірити зв'язок і хуки"><code>modtoken doctor</code> діагностика</button>
-          </div>
-        </div>
+        <div id="setup-manual" class="hide"></div>
       </div>
     </div>
 
     <div class="card">
       <div class="card-head" style="margin-bottom:12px">
         <div>
-          <h2>Мої пристрої за агентами</h2>
+          <h2>Мої пристрої</h2>
           <p class="sub">Наведи на іконку праворуч від пристрою, щоб побачити дію (перейменувати, видати новий токен, відкликати або видалити).</p>
         </div>
       </div>

@@ -362,3 +362,79 @@ test('setup: syncAgentDevice keeps matching agent token, syncs existing sibling 
   assert.equal(r3.token.length, 64)
   assert.ok(rows.some(r => r.name === 'codex-KOTUS'))
 })
+
+// A fake D1 that records every statement; `devices` answers the two SELECTs the device code makes.
+function fakeDevicesDb(devices) {
+  const log = []
+  const stmt = sql => ({
+    sql, args: [],
+    bind(...a) { this.args = a; return this },
+    async all() {
+      if (sql.includes('token_hash FROM devices WHERE user_email = ? AND id IN')) {
+        const [, a, b] = this.args
+        return { results: devices.filter(d => d.id === a || d.id === b) }
+      }
+      if (sql.startsWith('SELECT id, name FROM devices WHERE user_email = ?')) return { results: devices.map(({ id, name }) => ({ id, name })) }
+      return { results: [] }
+    },
+    async run() { log.push(this); return { meta: { changes: 1 } } },
+  })
+  return { log, env: { DB: { prepare: stmt, async batch(stmts) { log.push(...stmts); return [] } } } }
+}
+
+test('devices: a reinstalled machine joins its existing device and takes over the new token (no -2 duplicate)', async () => {
+  const { maybeAutoNameDevice } = await import('../src/devices.ts')
+  const { env, log } = fakeDevicesDb([
+    { id: 'old', name: 'claude-KOTUS', last_seen: '2026-10-01T00:00:00Z', otlp_since: null, token_hash: 'old-hash' },
+    { id: 'fresh', name: 'claude-windows', last_seen: null, otlp_since: null, token_hash: 'fresh-hash' },
+  ])
+  const dev = { id: 'fresh', user_email: 'u@example.com', name: 'claude-windows' }
+  await maybeAutoNameDevice(env, dev, 'claude', 'kotus.local')
+  assert.deepEqual({ id: dev.id, name: dev.name }, { id: 'old', name: 'claude-KOTUS' }, 'the request carries on as the old device')
+  const sqls = log.map(s => s.sql)
+  assert.ok(sqls.some(q => q.startsWith('DELETE FROM devices WHERE id = ?')))
+  const take = log.find(s => s.sql.startsWith('UPDATE devices SET token_hash = ?'))
+  assert.deepEqual(take.args, ['fresh-hash', 'old', 'u@example.com'])
+  assert.ok(sqls.indexOf(take.sql) > sqls.findIndex(q => q.startsWith('DELETE FROM devices WHERE id = ?')), 'token moves after the source row is gone')
+  assert.equal(sqls.some(q => q.startsWith('UPDATE devices SET name = ?')), false, 'no renaming to -2')
+})
+
+test('devices: another agent or a custom name is never merged', async () => {
+  const { maybeAutoNameDevice } = await import('../src/devices.ts')
+  const a = fakeDevicesDb([
+    { id: 'old', name: 'codex-KOTUS', token_hash: 'h1' }, { id: 'fresh', name: 'claude-windows', token_hash: 'h2' },
+  ])
+  const dev = { id: 'fresh', user_email: 'u@example.com', name: 'claude-windows' }
+  await maybeAutoNameDevice(a.env, dev, 'claude', 'KOTUS')
+  assert.equal(dev.id, 'fresh')
+  assert.ok(a.log.some(s => s.sql.startsWith('UPDATE devices SET name = ?') && s.args[0] === 'claude-KOTUS'))
+  const b = fakeDevicesDb([
+    { id: 'old', name: 'claude-KOTUS', token_hash: 'h1' }, { id: 'mine', name: 'my laptop', token_hash: 'h2' },
+  ])
+  const own = { id: 'mine', user_email: 'u@example.com', name: 'my laptop' }
+  await maybeAutoNameDevice(b.env, own, 'claude', 'KOTUS')
+  assert.equal(own.id, 'mine')
+  assert.equal(b.log.some(s => s.sql.startsWith('DELETE FROM devices')), false)
+})
+
+test('devices: existing <agent>-<host>-N duplicates are merged into <agent>-<host> with the live token; revoked ones and placeholders stay', async () => {
+  const { env, log } = fakeDevicesDb([
+    { id: 'b1', name: 'claude-brolafkodev', token_hash: 'dead1' }, { id: 'b2', name: 'claude-brolafkodev-2', token_hash: 'live2' },
+    { id: 'k1', name: 'claude-KOTUS', token_hash: 'dead3' }, { id: 'k2', name: 'claude-KOTUS-2', token_hash: 'live4' },
+    { id: 'r1', name: 'codex-PC', token_hash: 'x' }, { id: 'r2', name: 'codex-PC-2', token_hash: 'y' },
+    { id: 'p1', name: 'claude-linux', token_hash: 'p1' }, { id: 'p2', name: 'claude-linux-2', token_hash: 'p2' },
+    { id: 'o1', name: 'claude-solo-2', token_hash: 'z' },
+  ])
+  const rows = [
+    { id: 'b1', name: 'claude-brolafkodev' }, { id: 'b2', name: 'claude-brolafkodev-2', created_at: '2026-12-21' },
+    { id: 'k1', name: 'claude-KOTUS' }, { id: 'k2', name: 'claude-KOTUS-2', created_at: '2026-12-21' },
+    { id: 'r1', name: 'codex-PC' }, { id: 'r2', name: 'codex-PC-2', revoked: 1 },
+    { id: 'p1', name: 'claude-linux' }, { id: 'p2', name: 'claude-linux-2' },
+    { id: 'o1', name: 'claude-solo-2' },
+  ]
+  assert.equal(await autoConsolidateDevices(env, 'u@example.com', rows), true)
+  const takes = log.filter(s => s.sql.startsWith('UPDATE devices SET token_hash = ?')).map(s => s.args.slice(0, 2))
+  assert.deepEqual(takes, [['live2', 'b1'], ['live4', 'k1']])
+  const deleted = log.filter(s => s.sql.startsWith('DELETE FROM devices WHERE id = ?')).map(s => s.args[0]).sort()
+  assert.deepEqual(deleted, ['b2', 'k2'])
+})

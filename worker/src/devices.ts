@@ -29,6 +29,25 @@ export function autoDeviceName(agent: string, place: string, existingNames: stri
 }
 
 /**
+ * The plain `<agent>-<hostname>` name an install script's hostname leads to (no `-2` suffix), or null: the device has a custom name,
+ * or the host is missing / unusable. Only a device still carrying its auto-generated `<agent>-<place>` placeholder is ever renamed.
+ */
+export function hostBaseName(
+  currentName: string,
+  agent: string | null | undefined,
+  rawHost: string | null | undefined,
+): string | null {
+  if (!isAutoDeviceName(currentName) || typeof rawHost !== 'string') return null
+  const firstLabel = rawHost.trim().split('.')[0] ?? ''
+  const host = firstLabel.replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 32)
+  if (host.length < 2 || /^localhost$/i.test(host)) return null
+  const prefix = typeof agent === 'string' && (PROVIDERS as readonly string[]).includes(agent)
+    ? agent
+    : currentName.trim().split('-')[0].toLowerCase()
+  return `${prefix}-${host}`
+}
+
+/**
  * Computes `<agent>-<hostname>` when an install script reports the machine's hostname (`GET /v1/config?agent=...&host=...`),
  * but ONLY if the device still has its auto-generated `<agent>-<place>` placeholder name (never overwrites a custom name).
  */
@@ -38,14 +57,8 @@ export function hostDeviceName(
   rawHost: string | null | undefined,
   existingNames: string[] = [],
 ): string | null {
-  if (!isAutoDeviceName(currentName) || typeof rawHost !== 'string') return null
-  const firstLabel = rawHost.trim().split('.')[0] ?? ''
-  const host = firstLabel.replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 32)
-  if (host.length < 2 || /^localhost$/i.test(host)) return null
-  const prefix = typeof agent === 'string' && (PROVIDERS as readonly string[]).includes(agent)
-    ? agent
-    : currentName.trim().split('-')[0].toLowerCase()
-  return uniqueName(`${prefix}-${host}`, existingNames)
+  const base = hostBaseName(currentName, agent, rawHost)
+  return base ? uniqueName(base, existingNames) : null
 }
 
 /**
@@ -84,8 +97,17 @@ export async function maybeAutoNameDevice(
   }
 
   const { results } = await env.DB.prepare('SELECT id, name FROM devices WHERE user_email = ?').bind(dev.user_email).all<{ id: string; name: string }>()
-  const taken = results.map(r => r.name)
   const ownAgent = /^(claude|codex|antigravity)-/i.exec(dev.name.trim())?.[1]?.toLowerCase() ?? agent
+  // The same machine set up again (a reinstalled OS, a new token from the dashboard): the device `<agent>-<host>` already exists, so this
+  // fresh placeholder joins it (its history stays, it takes over the new token) instead of becoming a `-2` duplicate.
+  const base = hostBaseName(dev.name, ownAgent, rawHost)
+  const twin = base ? results.find(r => r.id !== dev.id && r.name.trim().toLowerCase() === base.toLowerCase()) : undefined
+  if (twin && await mergeDevices(env, dev.user_email, twin.id, dev.id, { takeToken: true })) {
+    dev.id = twin.id
+    dev.name = twin.name
+    return
+  }
+  const taken = results.map(r => r.name)
   const next = hostDeviceName(dev.name, ownAgent, rawHost, taken.filter(n => n !== dev.name))
   if (next && next !== dev.name) {
     await env.DB.prepare('UPDATE devices SET name = ? WHERE id = ?').bind(next, dev.id).run()
@@ -179,10 +201,12 @@ export async function syncAgentDevice(
  * Merges `sourceId` into `targetId` for `email`: transfers all turns, calls, seen fields, limits, mod sessions/turns, and events
  * to `targetId` (ignoring duplicates), recomputes `hourly_buckets` and `last_seen`/`otlp_since`, and deletes `sourceId`.
  */
-export async function mergeDevices(env: Env, email: string, targetId: string, sourceId: string): Promise<boolean> {
+export async function mergeDevices(
+  env: Env, email: string, targetId: string, sourceId: string, opts: { takeToken?: boolean } = {},
+): Promise<boolean> {
   if (!targetId || !sourceId || targetId === sourceId) return false
-  const { results } = await env.DB.prepare('SELECT id, last_seen, otlp_since FROM devices WHERE user_email = ? AND id IN (?, ?)')
-    .bind(email, targetId, sourceId).all<{ id: string; last_seen: string | null; otlp_since: string | null }>()
+  const { results } = await env.DB.prepare('SELECT id, last_seen, otlp_since, token_hash FROM devices WHERE user_email = ? AND id IN (?, ?)')
+    .bind(email, targetId, sourceId).all<{ id: string; last_seen: string | null; otlp_since: string | null; token_hash?: string }>()
   const target = results.find(r => r.id === targetId)
   const source = results.find(r => r.id === sourceId)
   if (!target || !source) return false
@@ -204,6 +228,10 @@ export async function mergeDevices(env: Env, email: string, targetId: string, so
     env.DB.prepare('DELETE FROM mod_sessions WHERE device_id = ?').bind(sourceId),
     env.DB.prepare('UPDATE devices SET last_seen = ?, otlp_since = ? WHERE id = ? AND user_email = ?').bind(lastSeen, otlpSince, targetId, email),
     env.DB.prepare('DELETE FROM devices WHERE id = ? AND user_email = ?').bind(sourceId, email),
+    // after the source row is gone (token_hash is UNIQUE), in the same transaction: the target now answers to the source's live token
+    ...(opts.takeToken && source.token_hash
+      ? [env.DB.prepare('UPDATE devices SET token_hash = ?, revoked = 0 WHERE id = ? AND user_email = ?').bind(source.token_hash, targetId, email)]
+      : []),
   ])
 
   await env.DB.batch([
@@ -249,9 +277,29 @@ const LEGACY_AUTO_RESET: Readonly<Record<string, { agent: (typeof PROVIDERS)[num
  * Idempotent one-time consolidation of the legacy duplicate devices and reset of manual legacy names to auto-placeholders
  * (`<agent>-<place>`) so each sits in its right agent group and auto-updates to `<agent>-<hostname>` on next connection.
  */
-export async function autoConsolidateDevices(env: Env, email: string, rows: { id: string; name: string }[]): Promise<boolean> {
+export async function autoConsolidateDevices(
+  env: Env, email: string, rows: { id: string; name: string; revoked?: unknown; created_at?: unknown }[],
+): Promise<boolean> {
   const byName = new Map(rows.map(r => [r.name, r]))
   let changed = false
+
+  // `<agent>-<host>-N` next to an existing `<agent>-<host>`: the same machine set up again (an older rule numbered it instead of joining it).
+  // The numbered one holds the live token, the plain one the history: merge them into the plain one, keeping the live token. Revoked ones stay.
+  const lowerNames = new Map(rows.map(r => [r.name.trim().toLowerCase(), r]))
+  const dups = rows
+    .filter(r => !r.revoked && /^(claude|codex|antigravity)-.+-\d+$/i.test(r.name.trim()))
+    .sort((a, b) => String(a.created_at ?? '').localeCompare(String(b.created_at ?? '')))
+  for (const dup of dups) {
+    const m = /^((?:claude|codex|antigravity)-(.+))-\d+$/i.exec(dup.name.trim())
+    if (!m || /^(windows|linux|cloud)$/i.test(m[2])) continue
+    const keep = lowerNames.get(m[1].toLowerCase())
+    if (!keep || keep.id === dup.id) continue
+    if (await mergeDevices(env, email, keep.id, dup.id, { takeToken: true })) {
+      byName.delete(dup.name)
+      lowerNames.delete(dup.name.trim().toLowerCase())
+      changed = true
+    }
+  }
 
   for (const m of LEGACY_MERGES) {
     const target = byName.get(m.target) ?? m.fallbackTargets.map(t => byName.get(t)).find(Boolean)

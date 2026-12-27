@@ -1,4 +1,4 @@
-// The Devices tab: add a device grouped by agent (its token and the OpenTelemetry settings to paste), rename, a new token, revoke.
+// The Devices tab: devices grouped by machine (each agent's token is a row), add a device (its token and the OpenTelemetry settings to paste), rename, a new token, revoke.
 import { load } from '../core/load.ts'
 import { providerColor, providerLabel } from '../core/palette.ts'
 import { api } from '../lib/api.ts'
@@ -212,35 +212,60 @@ const deleteButton = (d: DeviceRow): HTMLElement => el('button', { type: 'button
 
 const countWord = (n: number): string => (n === 0 ? 'немає пристроїв' : n === 1 ? '1 пристрій' : n < 5 ? `${n} пристрої` : `${n} пристроїв`)
 
+interface Machine { key: string; label: string; place: Place; devices: DeviceRow[] }
+
+/** The agent a device is for: the prefix of its name (`claude-KOTUS`), else the first agent it reported data for. */
+function primaryAgent(d: DeviceRow, log: PluginEntry[]): Agent {
+  const m = /^(claude|codex|antigravity)-/i.exec(d.name.trim())
+  return m ? (m[1].toLowerCase() as Agent) : deviceAgents(d, log)[0]
+}
+
+/** The machine a device runs on: the part of `<agent>-<host>` after the agent; a placeholder (`claude-windows`) has no host yet, so
+ *  those are gathered per place; a device with its own name is a machine of its own. */
+function machineOf(d: DeviceRow, agent: Agent): { key: string; label: string; place: Place } {
+  const pick = guessSetup(d.name, [agent], savedSetups()[d.name], { agent, place: defaultPlace() })
+  const rest = /^(?:claude|codex|antigravity)-(.+)$/i.exec(d.name.trim())?.[1]
+  if (!rest) return { key: 'name:' + d.name.trim().toLowerCase(), label: d.name.trim(), place: pick.place }
+  const ph = /^(windows|linux|cloud)(?:-\d+)?$/i.exec(rest)
+  if (ph) return { key: 'place:' + ph[1].toLowerCase(), label: `Ім'я ПК ще невідоме · ${PLACE_LABEL[ph[1].toLowerCase() as Place]}`, place: ph[1].toLowerCase() as Place }
+  return { key: 'host:' + rest.toLowerCase(), label: rest, place: pick.place }
+}
+
 export async function loadDevices(): Promise<DeviceRow[]> {
   const [list, log] = await Promise.all([api<DeviceRow[]>('/devices'), api<PluginEntry[]>('/plugin-log').catch(() => [] as PluginEntry[])])
-  const byAgent = new Map<Agent, DeviceRow[]>(AGENTS.map(a => [a, []]))
+  const machines = new Map<string, Machine>()
   for (const d of list) {
-    for (const a of deviceAgents(d, log)) byAgent.get(a)?.push(d)
+    const agent = primaryAgent(d, log)
+    const m = machineOf(d, agent)
+    const cur = machines.get(m.key) ?? { ...m, devices: [] }
+    cur.devices.push(d)
+    machines.set(m.key, cur)
   }
-  const groups = AGENTS.map(a => {
-    const devs = byAgent.get(a) ?? []
+  const order = (d: DeviceRow): number => AGENTS.indexOf(primaryAgent(d, log))
+  const groups = [...machines.values()].map(m => {
+    const devs = [...m.devices].sort((x, y) => order(x) - order(y))
     const activeDevs = devs.filter(d => !d.revoked)
     const revokedDevs = devs.filter(d => d.revoked)
-    const color = providerColor(a)
-    const label = providerLabel(a)
+    const present = new Set(activeDevs.map(d => primaryAgent(d, log)))
+    const missing = AGENTS.find(a => !present.has(a)) ?? 'claude'
     return el('div', { class: 'dev-group' },
       el('div', { class: 'dev-group-head' },
         el('div', { class: 'dev-group-title' },
-          el('i', { style: `background:${color}` }),
-          el('span', {}, label),
+          el('span', {}, m.label),
+          el('span', { class: 'dev-place' }, PLACE_LABEL[m.place]),
+          ...AGENTS.filter(a => present.has(a)).map(a => el('span', { class: 'ptag', style: `border-color:${providerColor(a)};color:${providerColor(a)}` }, providerLabel(a))),
           el('span', { class: 'dev-group-count' }, `· ${countWord(activeDevs.length)}${revokedDevs.length ? ` (+${revokedDevs.length} відкл.)` : ''}`)),
-        el('button', { type: 'button', class: 'dev-group-add', 'data-tip': `Додати пристрій для ${label}`, onclick: () => pickAgentForAdd(a) }, icon(ICON_PLUS, 14), `Додати`)),
+        el('button', { type: 'button', class: 'dev-group-add', 'data-tip': `Додати агента на цей ПК (${providerLabel(missing)})`, onclick: () => pickAgentForAdd(missing) }, icon(ICON_PLUS, 14), 'Додати')),
       ...(activeDevs.length
-        ? activeDevs.map(d => deviceRow(d, a, log, list))
-        : [el('div', { class: 'dev-group-empty' }, `Для ${label} немає активних пристроїв.`)]),
+        ? activeDevs.map(d => deviceRow(d, primaryAgent(d, log), log, list))
+        : [el('div', { class: 'dev-group-empty' }, 'Немає активних токенів.')]),
       ...(revokedDevs.length
         ? [el('details', { class: 'revoked-fold' },
-            el('summary', {}, `Відкликані пристрої (${revokedDevs.length})`),
-            ...revokedDevs.map(d => deviceRow(d, a, log, list)))]
+            el('summary', {}, `Відкликані токени (${revokedDevs.length})`),
+            ...revokedDevs.map(d => deviceRow(d, primaryAgent(d, log), log, list)))]
         : []))
   })
-  $('dev-list').replaceChildren(...groups)
+  $('dev-list').replaceChildren(...(groups.length ? groups : [el('div', { class: 'dev-group-empty' }, 'Пристроїв ще немає.')]))
   fillHistoryDevices(list)
   void loadReadTokens()
   return list
@@ -318,7 +343,15 @@ export function initDevices(): void {
     btn.addEventListener('click', () => void copyText(btn.dataset.copy ?? '', btn))
   })
 
+  const addCard = $('add-card')
+  const openAdd = (): void => { addCard.classList.remove('hide'); $('add-manual-btn').textContent = '× Сховати' }
+  $('add-manual-btn').addEventListener('click', () => {
+    if (addCard.classList.contains('hide')) { openAdd(); addCard.scrollIntoView({ behavior: 'smooth', block: 'start' }) }
+    else { addCard.classList.add('hide'); $('add-manual-btn').textContent = '+ Додати вручну' }
+  })
+
   pickAgentForAdd = (a: Agent) => {
+    openAdd()
     agent.set(a)
     updatePlaceholder()
     $('setup-pick').scrollIntoView({ behavior: 'smooth', block: 'start' })
@@ -333,6 +366,7 @@ export function initDevices(): void {
 
   showSetup = (t, name, providers = []) => {
     token = t; device = name
+    openAdd()
     const pick = guessSetup(name, providers, savedSetups()[name], { agent: agent.get(), place: place.get() })
     agent.set(pick.agent); place.set(pick.place)
     render()
