@@ -32,3 +32,8 @@
 - [x] **Збій запуску PowerShell-інсталяторів на Windows через `irm` + `[scriptblock]::Create(...)` (`# : The term '#' is not recognized...`)**
   - **Причина:** `worker/scripts/install.ps1`, `install-codex.ps1` та `install-antigravity.ps1` мали початковий UTF-8 BOM (`0xEF 0xBB 0xBF`), який у Windows PowerShell 5.1 потрапляє до `[scriptblock]::Create((irm ...))` на початок першого рядка, ламаючи коментар `# ...` та блок `param(...)`. Крім того, `install.ps1` використовував `Set-Content -Encoding utf8` (пише BOM у JSON).
   - **Виправлення:** прибрано UTF-8 BOM з усіх трьох `worker/scripts/*.ps1`, у `install.ps1` запис JSON переведено на `[System.IO.File]::WriteAllText(..., UTF8Encoding $false)` і читання `-Encoding UTF8`, додано регресійний тест у `worker/test/setup.test.mjs`.
+
+## 2026-12-27
+- [x] **Після злиття дублів (`claude-KOTUS-2` → `claude-KOTUS`) телеметрія з ПК замовкла.** Причина: консолідація віддавала основному пристрою токен нумерованого дубля, який ніколи не надсилав даних (живий токен був у основного). Виправлено правилом «живий токен — той, що надсилав пізніше». Для вже постраждалих ПК: дашборд → Пристрої → іконка ключа біля пристрою → `modtoken renew <новий токен>`.
+- [x] **`modtoken update` ставив мертвий токен** (див. progress: `modtoken renew`).
+- [x] **Antigravity `.ps1`: `(if …)` у Windows PowerShell 5.1** ламав PreInvocation (`turn_seq`) і `statusline` (`$ctxTok`); помилки ковтав порожній `catch {}`.

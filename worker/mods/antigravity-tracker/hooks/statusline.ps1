@@ -238,9 +238,9 @@ try {
     }
 
     $ctxTok = if ($cu) {
-      (if ($cu.input_tokens -ge 0) { [int64]$cu.input_tokens } else { 0 }) +
-      (if ($cu.cache_read_input_tokens -ge 0) { [int64]$cu.cache_read_input_tokens } else { 0 }) +
-      (if ($cu.cache_creation_input_tokens -ge 0) { [int64]$cu.cache_creation_input_tokens } else { 0 })
+      $(if ($cu.input_tokens -ge 0) { [int64]$cu.input_tokens } else { 0 }) +
+      $(if ($cu.cache_read_input_tokens -ge 0) { [int64]$cu.cache_read_input_tokens } else { 0 }) +
+      $(if ($cu.cache_creation_input_tokens -ge 0) { [int64]$cu.cache_creation_input_tokens } else { 0 })
     } else { $null }
     $ctxObj = @{ tokens = $ctxTok; window = if ($cwSize -gt 0) { $cwSize } else { $null }; pct = if ($cw -and $null -ne $cw.used_percentage) { [double]$cw.used_percentage } else { $null } }
     Save-Json $stPath @{ seq = $seq; total_input = $totalIn; total_output = $totalOut; cost_usd = $costTotal; subagent_usd = $costSub; last_cu_sig = $lastCuSig; last_call_ms = $lastCallMs; last_context = $ctxObj }
@@ -262,5 +262,8 @@ try {
 
   if ($Sync) { Deliver-Queue }
   else { Start-Process -WindowStyle Hidden -FilePath 'powershell' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath, '-Deliver') | Out-Null }
-} catch {}
+} catch {
+  # a failure must not stay invisible: the type and message go to last-error.txt on this computer only (never sent anywhere)
+  try { New-Item -ItemType Directory -Force $data | Out-Null; [System.IO.File]::WriteAllText((Join-Path $data 'last-error.txt'), ((Get-Date).ToUniversalTime().ToString('o') + ' statusline: ' + $_.Exception.GetType().Name + ': ' + ([string]$_.Exception.Message -replace '\s+', ' ')) + "`n", (New-Object System.Text.UTF8Encoding $false)) } catch {}
+}
 exit 0

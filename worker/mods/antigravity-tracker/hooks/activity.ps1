@@ -101,7 +101,7 @@ try {
     Call-Api $site $tok '/v1/activity' @{ provider = 'antigravity'; session = @{ id = $sid; started_at = $started; project = $proj; project_note = $note } } | Out-Null
   } elseif ($EventName -eq 'PreInvocation') {
     if (-not $st.turn) {
-      $seq = (if ($st.turn_seq) { [int]$st.turn_seq } else { 0 }) + 1
+      $seq = $(if ($st.turn_seq) { [int]$st.turn_seq } else { 0 }) + 1
       $think = if ($st.last_end) { [Math]::Max(0, [int64]([DateTimeOffset]::Parse($at) - [DateTimeOffset]::Parse([string]$st.last_end)).TotalMilliseconds) } else { $null }
       $turn = @{ id = "$($sid.Substring(0, [Math]::Min(36, $sid.Length)))-t$seq-$([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())"; start = $at; think_ms = $think }
       Save-Json $stPath @{ started_at = $started; project = $st.project; project_note = $st.project_note; sent = [bool]$st.sent; turn_seq = $seq; turn = $turn; last_end = $st.last_end }
@@ -123,6 +123,9 @@ try {
       }
     }
   }
-} catch {}
+} catch {
+  # a failure must not stay invisible: the type and message go to last-error.txt on this computer only (never sent anywhere)
+  try { New-Item -ItemType Directory -Force $data | Out-Null; [System.IO.File]::WriteAllText((Join-Path $data 'last-error.txt'), ((Get-Date).ToUniversalTime().ToString('o') + ' activity: ' + $_.Exception.GetType().Name + ': ' + ([string]$_.Exception.Message -replace '\s+', ' ')) + "`n", (New-Object System.Text.UTF8Encoding $false)) } catch {}
+}
 Write-Output '{}'
 exit 0

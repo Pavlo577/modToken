@@ -35,6 +35,7 @@ $agyDataDir = if ($env:ANTIGRAVITY_TRACKER_DIR) { $env:ANTIGRAVITY_TRACKER_DIR }
 $script:site = ''
 $script:token = ''
 $script:tokenSource = ''
+$script:forceToken = $false  # set by `modtoken renew`: every agent starts from the new PC token, not from the (possibly dead) one in its own config
 
 function Mask-Token([string]$t) {
   if (-not $t) { return '\u043d\u0435 \u0437\u0430\u0434\u0430\u043d\u043e' }
@@ -234,6 +235,7 @@ function Get-AgentOwnCredentials([string]$agent) {
 }
 
 function Get-AgentCredentials([string]$agent) {
+  if ($script:forceToken) { return @($script:site, $script:token) }
   $own = Get-AgentOwnCredentials $agent
   if ($own[0] -and $own[1]) { return $own }
   return @($script:site, $script:token)
@@ -243,17 +245,20 @@ function Sync-AgentWithServer([string]$agent, [string]$useSite, [string]$useTok)
   $h = if ($env:COMPUTERNAME) { [Uri]::EscapeDataString($env:COMPUTERNAME) } else { '' }
   $url = "$useSite/v1/config?sync=1&agent=$agent&host=$h&os=windows"
   $resp = $null
+  $fellBack = $false
   try {
     $resp = Invoke-RestMethod -Uri $url -Headers @{ 'x-device-token' = $useTok; 'User-Agent' = 'modToken-cli/1.0' } -TimeoutSec 6
   } catch {
     if ($script:token -and ($script:token -ne $useTok)) {
       try {
+        $fellBack = $true
         $resp = Invoke-RestMethod -Uri $url -Headers @{ 'x-device-token' = $script:token; 'User-Agent' = 'modToken-cli/1.0' } -TimeoutSec 6
       } catch {}
     }
   }
   if ($resp) {
-    $tok = if ($resp.PSObject.Properties['token'] -and $resp.token) { "$($resp.token)" } else { $useTok }
+    # the agent's own token was dead and the PC token works, and the server issued no other: the PC token is this agent's token
+    $tok = if ($resp.PSObject.Properties['token'] -and $resp.token) { "$($resp.token)" } elseif ($fellBack) { $script:token } else { $useTok }
     $dev = if ($resp.PSObject.Properties['device'] -and $resp.device) { "$($resp.device)" } else { '' }
     return @($tok, $dev)
   }
@@ -276,6 +281,7 @@ function Invoke-AgentInstaller([string]$agent) {
   $synced = Sync-AgentWithServer $agent $useSite $useTok
   $useTok = $synced[0]
   $syncedDev = $synced[1]
+  if (-not $syncedDev) { Write-Host '  [!] \u0421\u0435\u0440\u0432\u0435\u0440 \u043d\u0435 \u043f\u0456\u0434\u0442\u0432\u0435\u0440\u0434\u0438\u0432 \u0442\u043e\u043a\u0435\u043d \u0434\u043b\u044f $agent (\u0432\u0456\u0434\u0445\u0438\u043b\u0435\u043d\u043e \u0430\u0431\u043e \u043d\u0435\u0434\u043e\u0441\u0442\u0443\u043f\u043d\u0438\u0439). \u042f\u043a\u0449\u043e \u0434\u0430\u043d\u0456 \u043d\u0435 \u043d\u0430\u0434\u0445\u043e\u0434\u044f\u0442\u044c, \u0432\u0456\u0437\u044c\u043c\u0456\u0442\u044c \u043d\u043e\u0432\u0438\u0439 \u0442\u043e\u043a\u0435\u043d \u0443 \u0434\u0430\u0448\u0431\u043e\u0440\u0434\u0456 (\u041f\u0440\u0438\u0441\u0442\u0440\u043e\u0457 \u2192 \u0456\u043a\u043e\u043d\u043a\u0430 \u043a\u043b\u044e\u0447\u0430) \u0456 \u0432\u0438\u043a\u043e\u043d\u0430\u0439\u0442\u0435: modtoken renew' }
   if ($syncedDev) {
     if ($useTok -ne $prevTok) {
       Write-Host "  [\u21bb] \u0421\u0438\u043d\u0445\u0440\u043e\u043d\u0456\u0437\u043e\u0432\u0430\u043d\u043e \u043e\u043a\u0440\u0435\u043c\u0438\u0439 \u0442\u043e\u043a\u0435\u043d \u0434\u043b\u044f $agent \u2192 \u043f\u0440\u0438\u0441\u0442\u0440\u0456\u0439 \u00ab$syncedDev\u00bb ($(Mask-Token $useTok))"
@@ -306,12 +312,78 @@ function Invoke-Install([string]$target = 'all', [string]$s = '', [string]$t = '
   }
 }
 
+function Get-AgentLabel([string]$a) { switch ($a) { 'claude' { 'Claude Code' } 'codex' { 'Codex' } 'antigravity' { 'Antigravity' } default { $a } } }
+function Test-AgentConfigured([string]$a) { switch ($a) { 'claude' { Test-ClaudeConfigured } 'codex' { Test-CodexConfigured } 'antigravity' { Test-AgyConfigured } default { $false } } }
+function Test-AgentDetected([string]$a) { switch ($a) { 'claude' { Test-ClaudeDetected } 'codex' { Test-CodexDetected } 'antigravity' { Test-AgyDetected } default { $false } } }
+
+# HTTP status of a token against the server: 200 active, 401 revoked / replaced / wrong, 0 no connection.
+function Get-TokenCode([string]$site, [string]$tok) {
+  try {
+    $r = Invoke-WebRequest -Uri "$site/v1/config" -Headers @{ 'x-device-token' = $tok; 'User-Agent' = 'modToken-cli/1.0' } -UseBasicParsing -TimeoutSec 6
+    return [int]$r.StatusCode
+  } catch {
+    if ($_.Exception.Response) { return [int]$_.Exception.Response.StatusCode }
+    return 0
+  }
+}
+
+function Ask-Yes([string]$q) {
+  $a = Read-Host "$q [\u0422/\u043d]"
+  if ($null -eq $a) { return $false }
+  return ($a.Trim() -match '^(|[\u0442\u0422yY].*)$')
+}
+
+# Tests the PC token and the token of every connected agent. A token that does not work (HTTP 401) is reported and the user is asked
+# at once whether to renew it. Sets $script:verifyResult: 0 = go on, 10 = the renewal was made (it already updated the agents), 1 = stop.
+function Test-Tokens {
+  $script:verifyResult = 0
+  $bad = @()
+  $pcCode = 0
+  Write-Host '  \u041f\u0435\u0440\u0435\u0432\u0456\u0440\u043a\u0430 \u0442\u043e\u043a\u0435\u043d\u0456\u0432:'
+  if ($script:token) {
+    $pcCode = Get-TokenCode $script:site $script:token
+    if ($pcCode -eq 200) { Write-Host "    [\u2713] \u0422\u043e\u043a\u0435\u043d \u041f\u041a \u0430\u043a\u0442\u0438\u0432\u043d\u0438\u0439 ($(Mask-Token $script:token))" }
+    elseif ($pcCode -eq 401) { Write-Host '    [\u2717] \u0422\u043e\u043a\u0435\u043d \u041f\u041a \u043d\u0435\u0430\u043a\u0442\u0438\u0432\u043d\u0438\u0439 (HTTP 401): \u0432\u0456\u0434\u043a\u043b\u0438\u043a\u0430\u043d\u043e \u0430\u0431\u043e \u0437\u0430\u043c\u0456\u043d\u0435\u043d\u043e' }
+    else { Write-Host "    [!] \u0421\u0435\u0440\u0432\u0435\u0440 $($script:site) \u043d\u0435\u0434\u043e\u0441\u0442\u0443\u043f\u043d\u0438\u0439 (HTTP $pcCode): \u043f\u0435\u0440\u0435\u0432\u0456\u0440\u0438\u0442\u0438 \u0442\u043e\u043a\u0435\u043d \u043d\u0435 \u0432\u0434\u0430\u043b\u043e\u0441\u044f" }
+  }
+  if ($script:forceToken) {
+    if ($pcCode -eq 401) { Write-Host '  \u041d\u043e\u0432\u0438\u0439 \u0442\u043e\u043a\u0435\u043d \u043d\u0435 \u0430\u043a\u0442\u0438\u0432\u043d\u0438\u0439: \u043f\u0435\u0440\u0435\u0432\u0456\u0440\u0442\u0435, \u0449\u043e \u0441\u043a\u043e\u043f\u0456\u044e\u0432\u0430\u043b\u0438 \u0439\u043e\u0433\u043e \u043f\u043e\u0432\u043d\u0456\u0441\u0442\u044e.'; $script:verifyResult = 1 }
+    return
+  }
+  foreach ($a in @('antigravity', 'claude', 'codex')) {
+    if (-not (Test-AgentConfigured $a)) { continue }
+    $own = Get-AgentOwnCredentials $a
+    if (-not $own[1]) { continue }
+    $label = Get-AgentLabel $a
+    $c = if ($own[1] -eq $script:token) { $pcCode } else { Get-TokenCode $own[0] $own[1] }
+    if ($c -eq 200) { Write-Host "    [\u2713] ${label}: \u0442\u043e\u043a\u0435\u043d \u0430\u043a\u0442\u0438\u0432\u043d\u0438\u0439 ($(Mask-Token $own[1]))" }
+    elseif ($c -eq 401) {
+      if ($pcCode -eq 200) { Write-Host "    [\u21bb] ${label}: \u0432\u043b\u0430\u0441\u043d\u0438\u0439 \u0442\u043e\u043a\u0435\u043d \u043d\u0435\u0430\u043a\u0442\u0438\u0432\u043d\u0438\u0439, \u0431\u0443\u0434\u0435 \u0437\u0430\u043c\u0456\u043d\u0435\u043d\u043e \u0442\u043e\u043a\u0435\u043d\u043e\u043c \u041f\u041a" }
+      else { Write-Host "    [\u2717] ${label}: \u0442\u043e\u043a\u0435\u043d \u043d\u0435\u0430\u043a\u0442\u0438\u0432\u043d\u0438\u0439 (HTTP 401)"; $bad += $a }
+    }
+    else { Write-Host "    [!] ${label}: \u0441\u0435\u0440\u0432\u0435\u0440 \u043d\u0435\u0434\u043e\u0441\u0442\u0443\u043f\u043d\u0438\u0439 (HTTP $c)" }
+  }
+  if ($bad.Count -eq 0 -and $pcCode -eq 401) { $bad = @('pc') }
+  if ($bad.Count -gt 0) {
+    Write-Host ''
+    Write-Host '  \u0422\u043e\u043a\u0435\u043d \u043d\u0435\u0430\u043a\u0442\u0438\u0432\u043d\u0438\u0439 \u2014 \u0439\u043e\u0433\u043e \u0442\u0440\u0435\u0431\u0430 \u043e\u043d\u043e\u0432\u0438\u0442\u0438 (\u043d\u043e\u0432\u0438\u0439: \u0434\u0430\u0448\u0431\u043e\u0440\u0434 \u2192 \u041f\u0440\u0438\u0441\u0442\u0440\u043e\u0457 \u2192 \u0456\u043a\u043e\u043d\u043a\u0430 \u043a\u043b\u044e\u0447\u0430 \u0431\u0456\u043b\u044f \u043f\u0440\u0438\u0441\u0442\u0440\u043e\u044e).'
+    if (Ask-Yes '  \u0412\u0438\u043a\u043e\u043d\u0430\u0442\u0438 \u043e\u043d\u043e\u0432\u043b\u0435\u043d\u043d\u044f \u0442\u043e\u043a\u0435\u043d\u0430 \u0437\u0430\u0440\u0430\u0437?') {
+      Invoke-Renew
+      $script:verifyResult = 10
+      return
+    }
+    Write-Host '  \u041f\u0440\u043e\u043f\u0443\u0449\u0435\u043d\u043e. \u041f\u0456\u0437\u043d\u0456\u0448\u0435: modtoken renew'
+  }
+}
+
 function Invoke-Update {
   Discover-Credentials | Out-Null
   if (-not $script:site -or -not $script:token) {
     if (-not (Prompt-CredentialsIfMissing)) { return }
   }
   Write-Host '\u041e\u043d\u043e\u0432\u043b\u0435\u043d\u043d\u044f Token Tracker CLI \u0442\u0430 \u0432\u0441\u0456\u0445 \u043f\u0456\u0434\u043a\u043b\u044e\u0447\u0435\u043d\u0438\u0445 \u0430\u0433\u0435\u043d\u0442\u0456\u0432...'
+  Test-Tokens
+  if ($script:verifyResult -ne 0) { return }
   Ensure-CliInstalled
   try {
     $selfCode = (Invoke-RestMethod "$raw/scripts/modtoken.ps1").TrimStart([char]0xFEFF)
@@ -341,6 +413,60 @@ function Invoke-Update {
     $updated = $true
   }
   if (-not $updated) { Write-Host '  \u041f\u0456\u0434\u043a\u043b\u044e\u0447\u0435\u043d\u0438\u0445 \u0430\u0433\u0435\u043d\u0442\u0456\u0432 \u043d\u0435 \u0437\u043d\u0430\u0439\u0434\u0435\u043d\u043e. \u0417\u0430\u043f\u0443\u0441\u0442\u0456\u0442\u044c: modtoken install all' }
+  else {
+    Write-Host '  \u041f\u0435\u0440\u0435\u0432\u0456\u0440\u043a\u0430 \u043f\u0456\u0441\u043b\u044f \u043e\u043d\u043e\u0432\u043b\u0435\u043d\u043d\u044f:'
+    foreach ($a in @('antigravity', 'claude', 'codex')) {
+      if (-not (Test-AgentConfigured $a)) { continue }
+      $own = Get-AgentOwnCredentials $a
+      if (-not $own[1]) { continue }
+      $c = Get-TokenCode $own[0] $own[1]
+      $label = Get-AgentLabel $a
+      if ($c -eq 200) { Write-Host "    [\u2713] ${label}: \u0442\u043e\u043a\u0435\u043d \u0430\u043a\u0442\u0438\u0432\u043d\u0438\u0439 ($(Mask-Token $own[1]))" }
+      elseif ($c -eq 401) { Write-Host "    [\u2717] ${label}: \u0442\u043e\u043a\u0435\u043d \u043d\u0435\u0430\u043a\u0442\u0438\u0432\u043d\u0438\u0439 (HTTP 401): modtoken renew" }
+      else { Write-Host "    [!] ${label}: \u0441\u0435\u0440\u0432\u0435\u0440 \u043d\u0435\u0434\u043e\u0441\u0442\u0443\u043f\u043d\u0438\u0439 (HTTP $c)" }
+    }
+  }
+}
+
+# Menu 2: the agents found on this computer (all of them first, then alphabetically) with their state; connect or reconfigure the chosen one.
+function Show-ConnectMenu {
+  $list = @('antigravity', 'claude', 'codex') | Where-Object { (Test-AgentDetected $_) -or (Test-AgentConfigured $_) }
+  if (-not $list) {
+    Write-Host '  \u0416\u043e\u0434\u043d\u043e\u0433\u043e \u0430\u0433\u0435\u043d\u0442\u0430 \u043d\u0435 \u0432\u0438\u044f\u0432\u043b\u0435\u043d\u043e \u0443 \u0441\u0442\u0430\u043d\u0434\u0430\u0440\u0442\u043d\u0438\u0445 \u043f\u0430\u043f\u043a\u0430\u0445. \u0423\u0441\u0456 \u043c\u043e\u0436\u043d\u0430 \u043d\u0430\u043b\u0430\u0448\u0442\u0443\u0432\u0430\u0442\u0438 \u043d\u0430\u043f\u0435\u0440\u0435\u0434:'
+    $list = @('antigravity', 'claude', 'codex')
+  }
+  $list = @($list)
+  Write-Host '  \u0412\u0438\u044f\u0432\u043b\u0435\u043d\u0456 \u0430\u0433\u0435\u043d\u0442\u0438 \u043d\u0430 \u0446\u044c\u043e\u043c\u0443 \u041f\u041a:'
+  Write-Host '    1) \u0423\u0441\u0456'
+  for ($i = 0; $i -lt $list.Count; $i++) {
+    $a = $list[$i]
+    $st = if (Test-AgentConfigured $a) { '[\u2713] \u043f\u0456\u0434\u043a\u043b\u044e\u0447\u0435\u043d\u043e (\u043e\u043d\u043e\u0432\u0438\u0442\u0438 \u043d\u0430\u043b\u0430\u0448\u0442\u0443\u0432\u0430\u043d\u043d\u044f)' } else { '[\u2022] \u043d\u0435 \u043f\u0456\u0434\u043a\u043b\u044e\u0447\u0435\u043d\u043e (\u043f\u0456\u0434\u043a\u043b\u044e\u0447\u0438\u0442\u0438)' }
+    Write-Host ("    {0}) {1,-12} {2}" -f ($i + 2), (Get-AgentLabel $a), $st)
+  }
+  $ch = Read-Host "`n  \u0429\u043e \u043d\u0430\u043b\u0430\u0448\u0442\u0443\u0432\u0430\u0442\u0438? [1-$($list.Count + 1), Enter = \u043d\u0430\u0437\u0430\u0434]"
+  if ($null -eq $ch -or -not $ch.Trim()) { return }
+  $n = 0
+  if (-not [int]::TryParse($ch.Trim(), [ref]$n)) { Write-Host '  \u041d\u0435\u0432\u0456\u0440\u043d\u0438\u0439 \u0432\u0438\u0431\u0456\u0440.'; return }
+  if ($n -eq 1) { Invoke-Install 'all'; return }
+  if ($n -ge 2 -and $n -le $list.Count + 1) { Invoke-Install $list[$n - 2]; return }
+  Write-Host '  \u041d\u0435\u0432\u0456\u0440\u043d\u0438\u0439 \u0432\u0438\u0431\u0456\u0440.'
+}
+
+# Applies a NEW device token (dashboard: Devices, key icon) to this computer: saves it, then reconfigures every agent with it
+# (the other agents get their own tokens through sync). The way to recover after a reinstall or a revoked / replaced token.
+function Invoke-Renew([string]$newTok = '', [string]$newSite = '') {
+  Discover-Credentials | Out-Null
+  if ($newSite) { $script:site = $newSite.TrimEnd('/') }
+  if (-not $script:site) { $script:site = 'https://ait.bdev.pp.ua' }
+  if (-not $newTok) { $newTok = Read-Host '\u0412\u0441\u0442\u0430\u0432\u0442\u0435 \u041d\u041e\u0412\u0418\u0419 \u0442\u043e\u043a\u0435\u043d \u043f\u0440\u0438\u0441\u0442\u0440\u043e\u044e (\u0434\u0430\u0448\u0431\u043e\u0440\u0434 \u2192 \u041f\u0440\u0438\u0441\u0442\u0440\u043e\u0457 \u2192 \u0456\u043a\u043e\u043d\u043a\u0430 \u043a\u043b\u044e\u0447\u0430 \u0431\u0456\u043b\u044f \u043f\u0440\u0438\u0441\u0442\u0440\u043e\u044e)' }
+  $newTok = "$newTok".Trim()
+  if (-not $newTok) { Write-Host '\u0422\u043e\u043a\u0435\u043d \u043d\u0435 \u0432\u0432\u0435\u0434\u0435\u043d\u043e.'; return }
+  Save-Credentials $script:site $newTok
+  Ensure-CliInstalled
+  Write-Host "  [\u2713] \u041d\u043e\u0432\u0438\u0439 \u0442\u043e\u043a\u0435\u043d \u0437\u0431\u0435\u0440\u0435\u0436\u0435\u043d\u043e ($(Mask-Token $newTok)), \u0437\u0430\u0441\u0442\u043e\u0441\u043e\u0432\u0443\u044e \u0434\u043e \u0430\u0433\u0435\u043d\u0442\u0456\u0432..."
+  $script:forceToken = $true
+  try { Invoke-Update } finally { $script:forceToken = $false }
+  Write-Host '  \u041f\u0435\u0440\u0435\u0437\u0430\u043f\u0443\u0441\u0442\u0456\u0442\u044c Claude Code / Codex / Antigravity, \u0449\u043e\u0431 \u043d\u043e\u0432\u0456 \u0441\u0435\u0441\u0456\u0457 \u043f\u043e\u0447\u0430\u043b\u0438 \u043d\u0430\u0434\u0441\u0438\u043b\u0430\u0442\u0438 \u0434\u0430\u043d\u0456.'
 }
 
 function Invoke-Doctor {
@@ -390,11 +516,11 @@ function Show-Menu {
   while ($true) {
     Show-Status
     Write-Host '  \u041e\u0431\u0435\u0440\u0456\u0442\u044c \u0434\u0456\u044e:'
-    Write-Host '    1) \u041e\u043d\u043e\u0432\u0438\u0442\u0438 \u0432\u0441\u0435 (\u043f\u043b\u0430\u0433\u0456\u043d\u0438, \u0445\u0443\u043a\u0438, OTLP, \u0441\u0438\u043d\u0445\u0440\u043e\u043d\u0456\u0437\u0430\u0446\u0456\u044f \u0442\u043e\u043a\u0435\u043d\u0456\u0432 \u0456 modtoken)'
-    Write-Host '    2) \u041f\u0456\u0434\u043a\u043b\u044e\u0447\u0438\u0442\u0438 / \u043d\u0430\u043b\u0430\u0448\u0442\u0443\u0432\u0430\u0442\u0438 \u0432\u0441\u0456 \u0432\u0438\u044f\u0432\u043b\u0435\u043d\u0456 \u0430\u0433\u0435\u043d\u0442\u0438 \u043d\u0430 \u0446\u044c\u043e\u043c\u0443 \u041f\u041a'
-    Write-Host '    3) \u041f\u0456\u0434\u043a\u043b\u044e\u0447\u0438\u0442\u0438 \u043e\u043a\u0440\u0435\u043c\u0438\u0439 \u0430\u0433\u0435\u043d\u0442 (Claude Code / Codex / Antigravity)'
-    Write-Host '    4) \u0414\u0456\u0430\u0433\u043d\u043e\u0441\u0442\u0438\u043a\u0430 (doctor: \u043f\u0435\u0440\u0435\u0432\u0456\u0440\u043a\u0430 \u0441\u0435\u0440\u0432\u0435\u0440\u0430, \u0432\u0435\u0440\u0441\u0456\u0439, \u0445\u0443\u043a\u0456\u0432 \u0456 \u043f\u043e\u043c\u0438\u043b\u043e\u043a)'
-    Write-Host '    5) \u0417\u043c\u0456\u043d\u0438\u0442\u0438 \u0441\u0435\u0440\u0432\u0435\u0440 \u0430\u0431\u043e \u0442\u043e\u043a\u0435\u043d \u043f\u0440\u0438\u0441\u0442\u0440\u043e\u044e'
+    Write-Host '    1) \u041e\u043d\u043e\u0432\u0438\u0442\u0438 \u0432\u0441\u0435 (\u043f\u0435\u0440\u0435\u0432\u0456\u0440\u0438\u0442\u0438 \u0442\u043e\u043a\u0435\u043d\u0438, \u043e\u043d\u043e\u0432\u0438\u0442\u0438 \u043f\u043b\u0430\u0433\u0456\u043d\u0438, \u0445\u0443\u043a\u0438, OTLP \u0456 modtoken)'
+    Write-Host '    2) \u041f\u0456\u0434\u043a\u043b\u044e\u0447\u0438\u0442\u0438 / \u043d\u0430\u043b\u0430\u0448\u0442\u0443\u0432\u0430\u0442\u0438 \u0430\u0433\u0435\u043d\u0442\u0430 (\u0441\u043f\u0438\u0441\u043e\u043a \u0437\u043d\u0430\u0439\u0434\u0435\u043d\u0438\u0445 \u043d\u0430 \u041f\u041a)'
+    Write-Host '    3) \u041e\u043d\u043e\u0432\u0438\u0442\u0438 \u0442\u043e\u043a\u0435\u043d (\u0432\u0441\u0442\u0430\u0432\u0438\u0442\u0438 \u043d\u043e\u0432\u0438\u0439 \u0437 \u0434\u0430\u0448\u0431\u043e\u0440\u0434\u0443 \u0439 \u0437\u0430\u0441\u0442\u043e\u0441\u0443\u0432\u0430\u0442\u0438 \u0434\u043e \u0432\u0441\u0456\u0445 \u0430\u0433\u0435\u043d\u0442\u0456\u0432)'
+    Write-Host '    4) \u0414\u0456\u0430\u0433\u043d\u043e\u0441\u0442\u0438\u043a\u0430 (doctor: \u0441\u0435\u0440\u0432\u0435\u0440, \u0432\u0435\u0440\u0441\u0456\u0457, \u0445\u0443\u043a\u0438 \u0439 \u043f\u043e\u043c\u0438\u043b\u043a\u0438)'
+    Write-Host '    5) \u0417\u043c\u0456\u043d\u0438\u0442\u0438 \u0441\u0435\u0440\u0432\u0435\u0440 (\u0441\u043a\u0438\u043d\u0443\u0442\u0438 \u0437\u0431\u0435\u0440\u0435\u0436\u0435\u043d\u0438\u0439 \u0441\u0435\u0440\u0432\u0435\u0440 \u0456 \u0442\u043e\u043a\u0435\u043d)'
     Write-Host '    0) \u0412\u0438\u0445\u0456\u0434'
     $rawChoice = Read-Host "`n  \u0412\u0430\u0448 \u0432\u0438\u0431\u0456\u0440 [1-5, 0]"
     if ($null -eq $rawChoice) { return }
@@ -402,20 +528,8 @@ function Show-Menu {
     Write-Host ''
     switch ($ch) {
       '1' { Invoke-Update; Write-Host '' }
-      '2' { Invoke-Install 'all'; Write-Host '' }
-      '3' {
-        $ach = (Read-Host '  \u042f\u043a\u0438\u0439 \u0430\u0433\u0435\u043d\u0442 \u043f\u0456\u0434\u043a\u043b\u044e\u0447\u0438\u0442\u0438? (1 = Claude Code, 2 = Codex, 3 = Antigravity)').Trim()
-        switch ($ach) {
-          '1' { Invoke-Install 'claude' }
-          'claude' { Invoke-Install 'claude' }
-          '2' { Invoke-Install 'codex' }
-          'codex' { Invoke-Install 'codex' }
-          '3' { Invoke-Install 'antigravity' }
-          'antigravity' { Invoke-Install 'antigravity' }
-          default { Write-Host '  \u041d\u0435\u0432\u0456\u0440\u043d\u0438\u0439 \u0432\u0438\u0431\u0456\u0440.' }
-        }
-        Write-Host ''
-      }
+      '2' { Show-ConnectMenu; Write-Host '' }
+      '3' { Invoke-Renew; Write-Host '' }
       '4' { Invoke-Doctor; Write-Host '' }
       '5' {
         $script:site = ''; $script:token = ''
@@ -441,14 +555,13 @@ if ($Command -match '^https?://') {
     'update'  { Invoke-Update }
     'doctor'  { Invoke-Doctor }
     'install' { Invoke-Install $(if ($Arg1) { $Arg1 } else { 'all' }) $Arg2 $Arg3 }
+    'renew'   { Invoke-Renew $Arg1 $Arg2 }
     'token'   {
       if (-not $Arg1 -or -not $Arg2) { Write-Host '\u0412\u0438\u043a\u043e\u0440\u0438\u0441\u0442\u0430\u043d\u043d\u044f: modtoken token https://<\u0441\u0430\u0439\u0442> <\u0442\u043e\u043a\u0435\u043d>'; exit 1 }
-      Save-Credentials $Arg1 $Arg2
-      Ensure-CliInstalled
-      Write-Host "\u0422\u043e\u043a\u0435\u043d \u0437\u0431\u0435\u0440\u0435\u0436\u0435\u043d\u043e \u0432 $mtCfg"
+      Invoke-Renew $Arg2 $Arg1
     }
     default {
-      Write-Host '\u0412\u0438\u043a\u043e\u0440\u0438\u0441\u0442\u0430\u043d\u043d\u044f: modtoken [status|update|doctor|install [all|claude|codex|antigravity]|token <\u0441\u0430\u0439\u0442> <\u0442\u043e\u043a\u0435\u043d>]'
+      Write-Host '\u0412\u0438\u043a\u043e\u0440\u0438\u0441\u0442\u0430\u043d\u043d\u044f: modtoken [status|update|doctor|install [all|claude|codex|antigravity]|renew [token]|token <\u0441\u0430\u0439\u0442> <\u0442\u043e\u043a\u0435\u043d>]'
       exit 1
     }
   }

@@ -438,3 +438,76 @@ test('devices: existing <agent>-<host>-N duplicates are merged into <agent>-<hos
   const deleted = log.filter(s => s.sql.startsWith('DELETE FROM devices WHERE id = ?')).map(s => s.args[0]).sort()
   assert.deepEqual(deleted, ['b2', 'k2'])
 })
+
+test('modtoken renew: both CLIs have it, new token wins over the agents\' own dead ones, ps1 stays ASCII', () => {
+  const sh = readFileSync(new URL('../scripts/modtoken.sh', import.meta.url), 'utf8')
+  const ps = readFileSync(new URL('../scripts/modtoken.ps1', import.meta.url))
+  assert.ok(sh.includes('cmd_renew()') && sh.includes('FORCE_TOKEN=1') && /^\s*renew\)/m.test(sh))
+  const psText = ps.toString('latin1')
+  assert.ok(psText.includes('function Invoke-Renew') && psText.includes('$script:forceToken = $true') && psText.includes("'renew'"))
+  assert.equal([...ps].some(b => b > 127), false, 'modtoken.ps1 must be pure 7-bit ASCII')
+})
+
+test('modtoken renew (sh): saves the new token and writes it to the agent configs instead of the dead one', () => {
+  const root = mkdtempSync(join(tmpdir(), 'tt-renew-'))
+  const mtHome = join(root, 'mt'), claudeDir = join(root, 'claude'), binDir = join(root, 'bin')
+  const raw = 'file://' + new URL('..', import.meta.url).pathname.replace(/\/$/, '')
+  const env = { ...process.env, CLAUDE_CONFIG_DIR: claudeDir, CODEX_HOME: join(root, 'no-codex'), ANTIGRAVITY_CLI_DIR: join(root, 'no-agy'), GEMINI_CONFIG_DIR: join(root, 'no-agy2'), TT_RAW: raw, MODTOKEN_HOME: mtHome, MODTOKEN_BIN_DIR: binDir, PATH: '/usr/bin:/bin' }
+  const deadTok = 'dead0000dead0000dead0000dead0000', newTok = 'beef1111beef1111beef1111beef1111'
+  spawnSync('bash', [new URL('../scripts/install.sh', import.meta.url).pathname, 'https://x.test', deadTok], { env, encoding: 'utf8' })
+  const r = spawnSync('bash', [new URL('../scripts/modtoken.sh', import.meta.url).pathname, 'renew', newTok, 'https://x.test'], { env, encoding: 'utf8' })
+  assert.equal(r.stdout.includes(newTok), false, 'full token must never be printed')
+  const settings = readFileSync(join(claudeDir, 'settings.json'), 'utf8')
+  assert.ok(settings.includes(newTok) && !settings.includes(deadTok), r.stdout + r.stderr)
+  assert.equal(JSON.parse(readFileSync(join(mtHome, 'config.json'), 'utf8')).token, newTok)
+})
+
+test('devices: a numbered duplicate that never sent does not take the token of a working device; a fresh one is left alone', async () => {
+  const { env, log } = fakeDevicesDb([
+    { id: 'k1', name: 'claude-KOTUS', token_hash: 'live' }, { id: 'k2', name: 'claude-KOTUS-2', token_hash: 'unused' },
+    { id: 'n1', name: 'codex-NEW', token_hash: 'a' }, { id: 'n2', name: 'codex-NEW-2', token_hash: 'b' },
+  ])
+  const now = Date.parse('2026-12-27T12:00:00Z')
+  const rows = [
+    { id: 'k1', name: 'claude-KOTUS', last_seen: '2026-12-25T01:54:00Z' }, { id: 'k2', name: 'claude-KOTUS-2', created_at: '2026-12-21T10:00:00Z', last_seen: null },
+    { id: 'n1', name: 'codex-NEW', last_seen: '2026-12-26T01:00:00Z' }, { id: 'n2', name: 'codex-NEW-2', created_at: '2026-12-27T08:00:00Z', last_seen: null },
+  ]
+  assert.equal(await autoConsolidateDevices(env, 'u@example.com', rows, now), true)
+  assert.equal(log.some(s => s.sql.startsWith('UPDATE devices SET token_hash = ?')), false, 'the working token stays')
+  assert.deepEqual(log.filter(s => s.sql.startsWith('DELETE FROM devices WHERE id = ?')).map(s => s.args[0]), ['k2'])
+})
+
+test('modtoken menu: update verifies tokens and offers the renewal, connect lists agents alphabetically with their state', () => {
+  const sh = readFileSync(new URL('../scripts/modtoken.sh', import.meta.url), 'utf8')
+  const ps = readFileSync(new URL('../scripts/modtoken.ps1', import.meta.url), 'latin1')
+  assert.ok(sh.includes('verify_tokens') && sh.includes('Виконати оновлення токена зараз?') && sh.includes('menu_connect'))
+  assert.ok(ps.includes('function Test-Tokens') && ps.includes('function Show-ConnectMenu'))
+  assert.ok(sh.includes('for a in antigravity claude codex') && ps.includes("@('antigravity', 'claude', 'codex')"), 'agents in alphabetical order')
+})
+
+test('modtoken update (sh): a dead token is reported and the renewal is offered at once; a good one is confirmed', { timeout: 60_000 }, async () => {
+  const { createServer } = await import('node:http')
+  const { spawn } = await import('node:child_process')
+  const GOOD = 'abcdef0123456789abcdef0123456789'
+  const srv = createServer((q, r) => { r.statusCode = q.headers['x-device-token'] === GOOD ? 200 : 401; r.setHeader('content-type', 'application/json'); r.end('{"project":"off","device":"claude-x"}') })
+  await new Promise(ok => srv.listen(0, '127.0.0.1', ok))
+  const site = `http://127.0.0.1:${srv.address().port}`
+  try {
+    const root = mkdtempSync(join(tmpdir(), 'tt-verify-'))
+    const raw = 'file://' + new URL('..', import.meta.url).pathname.replace(/\/$/, '')
+    const env = { ...process.env, CLAUDE_CONFIG_DIR: join(root, 'c'), CODEX_HOME: join(root, 'x1'), ANTIGRAVITY_CLI_DIR: join(root, 'x2'), GEMINI_CONFIG_DIR: join(root, 'x3'), TT_RAW: raw, MODTOKEN_HOME: join(root, 'mt'), MODTOKEN_BIN_DIR: join(root, 'bin'), PATH: process.env.PATH }
+    const sync = (cmd, input) => new Promise(done => {
+      const p = spawn('bash', [cmd, 'update'], { env })
+      let out = ''; p.stdout.on('data', d => { out += d }); p.stderr.on('data', d => { out += d })
+      p.on('close', () => done(out)); p.stdin.end(input)
+    })
+    const script = new URL('../scripts/modtoken.sh', import.meta.url).pathname
+    spawnSync('bash', [new URL('../scripts/install.sh', import.meta.url).pathname, site, 'deadbeef0123456789deadbeef012345'], { env, encoding: 'utf8' })
+    const dead = await sync(script, 'н\n')
+    assert.ok(dead.includes('Токен неактивний') && dead.includes('Виконати оновлення токена зараз?') && dead.includes('modtoken renew'), dead)
+    const renewed = await sync(script, `\n${GOOD}\n`)
+    assert.ok(renewed.includes('Новий токен збережено') && renewed.includes('Токен ПК активний'), renewed)
+    assert.ok(readFileSync(join(root, 'c', 'settings.json'), 'utf8').includes(GOOD))
+    assert.equal(renewed.includes(GOOD), false, 'full token never printed')
+  } finally { srv.close() }
+})

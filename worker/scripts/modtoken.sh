@@ -10,7 +10,8 @@
 #   modtoken update                       # update modtoken + all configured agents on this computer
 #   modtoken doctor                       # full diagnostics (server reachability, token, versions, hooks, last-error)
 #   modtoken install [all|claude|codex|antigravity] [https://site] [token]
-#   modtoken token <https://site> <token> # save or switch site & device token
+#   modtoken renew [token]                # apply a NEW device token (prompts when omitted) to every agent on this computer
+#   modtoken token <https://site> <token> # same, for another site
 set -u
 
 RAW="${TT_RAW:-https://raw.githubusercontent.com/Pavlo577/modToken/main/worker}"
@@ -28,6 +29,8 @@ AGY_DATA_DIR="${ANTIGRAVITY_TRACKER_DIR:-$AGY_CLI_DIR/token-tracker}"
 SITE=""
 TOKEN=""
 TOKEN_SOURCE=""
+FORCE_TOKEN=0   # set by `modtoken renew`: every agent starts from the new PC token, not from the (possibly dead) one in its own config
+SYNC_CODE=""
 
 mask_token() {
   local t="${1:-}"
@@ -258,6 +261,10 @@ agent_own_credentials() {
 
 agent_credentials() {
   local agent="$1" own=""
+  if [ "$FORCE_TOKEN" = 1 ]; then
+    printf '%s %s\n' "$SITE" "$TOKEN"
+    return
+  fi
   own=$(agent_own_credentials "$agent")
   if [ -n "$own" ]; then
     printf '%s\n' "$own"
@@ -273,14 +280,19 @@ sync_agent_with_server() {
   code=$(curl -s -o "$resp" -w '%{http_code}' --connect-timeout 3 --max-time 6 \
     -H "x-device-token: $use_tok" -H "user-agent: modToken-cli/1.0" \
     "$use_site/v1/config?sync=1&agent=$agent&host=$host&os=linux" 2>/dev/null || echo "000")
+  local fell_back=0
   if [ "$code" = "401" ] && [ -n "$TOKEN" ] && [ "$TOKEN" != "$use_tok" ]; then
+    fell_back=1
     code=$(curl -s -o "$resp" -w '%{http_code}' --connect-timeout 3 --max-time 6 \
       -H "x-device-token: $TOKEN" -H "user-agent: modToken-cli/1.0" \
       "$use_site/v1/config?sync=1&agent=$agent&host=$host&os=linux" 2>/dev/null || echo "000")
   fi
+  SYNC_CODE="$code"
   if [ "$code" = "200" ]; then
     synced_tok=$(json_get "$resp" "d.get('token', '')")
     synced_dev=$(json_get "$resp" "d.get('device', '')")
+    # the agent's own token was dead and the PC token works, and the server issued no other: the PC token is this agent's token
+    [ "$fell_back" = 1 ] && [ -z "$synced_tok" ] && synced_tok="$TOKEN"
   fi
   rm -f "$resp"
   printf '%s|%s\n' "${synced_tok:-$use_tok}" "$synced_dev"
@@ -305,6 +317,9 @@ EOF
   sync_out=$(sync_agent_with_server "$agent" "$use_site" "$use_tok")
   use_tok="${sync_out%%|*}"
   synced_dev="${sync_out#*|}"
+  if [ "$SYNC_CODE" = "401" ]; then
+    echo "  [✗] Сервер відхилив токен для $agent (HTTP 401): токен відкликано або застарів. Візьміть новий у дашборді (Пристрої → іконка ключа) і виконайте: modtoken renew"
+  fi
   if [ -n "$synced_dev" ]; then
     if [ "$use_tok" != "$prev_tok" ]; then
       echo "  [↻] Синхронізовано окремий токен для $agent → пристрій «$synced_dev» ($(mask_token "$use_tok"))"
@@ -374,12 +389,88 @@ cmd_install() {
   esac
 }
 
+agent_label() {
+  case "$1" in claude) echo "Claude Code" ;; codex) echo "Codex" ;; antigravity) echo "Antigravity" ;; *) echo "$1" ;; esac
+}
+agent_is_configured() {
+  case "$1" in claude) claude_configured ;; codex) codex_configured ;; antigravity) agy_configured ;; *) return 1 ;; esac
+}
+agent_is_detected() {
+  case "$1" in claude) claude_detected ;; codex) codex_detected ;; antigravity) agy_detected ;; *) return 1 ;; esac
+}
+
+# HTTP status of a token against the server: 200 active, 401 revoked / replaced / wrong, 000 no connection.
+token_http_code() {
+  curl -s -o /dev/null -w '%{http_code}' --connect-timeout 3 --max-time 6 \
+    -H "x-device-token: $2" -H "user-agent: modToken-cli/1.0" "$1/v1/config" 2>/dev/null || echo "000"
+}
+
+ask_yes() {
+  local ans=""
+  printf '%s [Т/н]: ' "$1"
+  read_tty ans || return 1
+  case "$ans" in ""|[ТтYy]*) return 0 ;; *) return 1 ;; esac
+}
+
+# Tests the PC token and the token of every connected agent. A token that does not work (HTTP 401) is reported and the user is asked
+# at once whether to renew it. Returns 0 = go on, 10 = the renewal was made (it already updated the agents), 1 = stop.
+verify_tokens() {
+  local bad="" pc_code="" agent own own_site own_tok c label
+  echo "  Перевірка токенів:"
+  if [ -n "$TOKEN" ]; then
+    pc_code=$(token_http_code "$SITE" "$TOKEN")
+    case "$pc_code" in
+      200) echo "    [✓] Токен ПК активний ($(mask_token "$TOKEN"))" ;;
+      401) echo "    [✗] Токен ПК неактивний (HTTP 401): відкликано або замінено" ;;
+      *)   echo "    [!] Сервер $SITE недоступний (HTTP $pc_code): перевірити токен не вдалося" ;;
+    esac
+  fi
+  if [ "$FORCE_TOKEN" = 1 ]; then
+    if [ "$pc_code" = "401" ]; then echo "  Новий токен не активний: перевірте, що скопіювали його повністю."; return 1; fi
+    return 0
+  fi
+  for agent in antigravity claude codex; do
+    agent_is_configured "$agent" || continue
+    label=$(agent_label "$agent")
+    own=$(agent_own_credentials "$agent")
+    [ -n "$own" ] || continue
+    read -r own_site own_tok <<TOK
+$own
+TOK
+    if [ "$own_tok" = "$TOKEN" ]; then c="$pc_code"; else c=$(token_http_code "$own_site" "$own_tok"); fi
+    case "$c" in
+      200) echo "    [✓] $label: токен активний ($(mask_token "$own_tok"))" ;;
+      401)
+        if [ "$pc_code" = "200" ]; then
+          echo "    [↻] $label: власний токен неактивний, буде замінено токеном ПК"
+        else
+          echo "    [✗] $label: токен неактивний (HTTP 401)"; bad="$bad $agent"
+        fi ;;
+      *) echo "    [!] $label: сервер недоступний (HTTP $c)" ;;
+    esac
+  done
+  if [ -z "$bad" ] && [ "$pc_code" = "401" ]; then bad="pc"; fi
+  if [ -n "$bad" ]; then
+    echo ""
+    echo "  Токен неактивний — його треба оновити (новий: дашборд → Пристрої → іконка ключа біля пристрою)."
+    if ask_yes "  Виконати оновлення токена зараз?"; then
+      cmd_renew && return 10
+      return 1
+    fi
+    echo "  Пропущено. Пізніше: modtoken renew"
+  fi
+  return 0
+}
+
 cmd_update() {
   discover_credentials >/dev/null 2>&1 || true
   if [ -z "$SITE" ] || [ -z "$TOKEN" ]; then
     prompt_credentials_if_missing || return 1
   fi
   echo "Оновлення Token Tracker CLI та всіх підключених агентів..."
+  local vrc=0
+  verify_tokens || vrc=$?
+  case "$vrc" in 10) return 0 ;; 0) ;; *) return 1 ;; esac
   mkdir -p "$BIN_DIR"
   if curl -fsSL --max-time 30 "$RAW/scripts/modtoken.sh" -o "$BIN_PATH.new" 2>/dev/null; then
     chmod +x "$BIN_PATH.new" 2>/dev/null || true
@@ -413,7 +504,75 @@ cmd_update() {
   fi
   if [ "$updated" = 0 ]; then
     echo "  Підключених агентів не знайдено. Запустіть: modtoken install all"
+  else
+    local a o_site o_tok c
+    echo "  Перевірка після оновлення:"
+    for a in antigravity claude codex; do
+      agent_is_configured "$a" || continue
+      read -r o_site o_tok <<TOK
+$(agent_own_credentials "$a")
+TOK
+      [ -n "$o_tok" ] || continue
+      c=$(token_http_code "$o_site" "$o_tok")
+      if [ "$c" = "200" ]; then echo "    [✓] $(agent_label "$a"): токен активний ($(mask_token "$o_tok"))"
+      elif [ "$c" = "401" ]; then echo "    [✗] $(agent_label "$a"): токен неактивний (HTTP 401): modtoken renew"
+      else echo "    [!] $(agent_label "$a"): сервер недоступний (HTTP $c)"; fi
+    done
   fi
+}
+
+# Menu 2: the agents found on this computer (all of them first, then alphabetically) with their state; connect or reconfigure the chosen one.
+menu_connect() {
+  local list="" a i=1 ch="" st
+  for a in antigravity claude codex; do
+    if agent_is_detected "$a" || agent_is_configured "$a"; then list="$list $a"; fi
+  done
+  if [ -z "$list" ]; then
+    echo "  Жодного агента не виявлено у стандартних папках. Усі можна налаштувати наперед:"
+    list=" antigravity claude codex"
+  fi
+  echo "  Виявлені агенти на цьому ПК:"
+  echo "    $i) Усі"
+  for a in $list; do
+    i=$((i + 1))
+    if agent_is_configured "$a"; then st="[✓] підключено (оновити налаштування)"; else st="[•] не підключено (підключити)"; fi
+    printf '    %s) %-12s %s\n' "$i" "$(agent_label "$a")" "$st"
+  done
+  printf "\n  Що налаштувати? [1-%s, Enter = назад]: " "$i"
+  read_tty ch || return 0
+  [ -z "$ch" ] && return 0
+  if [ "$ch" = "1" ]; then cmd_install all; return 0; fi
+  i=1
+  for a in $list; do
+    i=$((i + 1))
+    if [ "$ch" = "$i" ]; then cmd_install "$a"; return 0; fi
+  done
+  echo "  Невірний вибір."
+}
+
+# Applies a NEW device token (from the dashboard: Пристрої → ключ «Новий токен») to this computer: saves it, then reconfigures every agent
+# with it (the other agents get their own tokens through sync). The way to recover after a reinstall or a revoked / replaced token.
+cmd_renew() {
+  local new_tok="${1:-}" new_site="${2:-}"
+  discover_credentials >/dev/null 2>&1 || true
+  [ -n "$new_site" ] && SITE="${new_site%/}"
+  [ -z "$SITE" ] && SITE="https://ait.bdev.pp.ua"
+  if [ -z "$new_tok" ]; then
+    printf "Вставте НОВИЙ токен пристрою (дашборд → Пристрої → іконка ключа біля пристрою): "
+    read_tty new_tok || true
+  fi
+  new_tok=$(printf '%s' "$new_tok" | tr -d '[:space:]')
+  if [ -z "$new_tok" ]; then
+    echo "Токен не введено."
+    return 1
+  fi
+  save_credentials "$SITE" "$new_tok"
+  ensure_cli_installed
+  echo "  [✓] Новий токен збережено ($(mask_token "$new_tok")), застосовую до агентів..."
+  FORCE_TOKEN=1
+  cmd_update
+  FORCE_TOKEN=0
+  echo "  Перезапустіть Claude Code / Codex / Antigravity, щоб нові сесії почали надсилати дані."
 }
 
 cmd_doctor() {
@@ -472,11 +631,11 @@ interactive_menu() {
   while true; do
     print_status
     echo "  Оберіть дію:"
-    echo "    1) Оновити все (плагіни, хуки, OTLP, синхронізація токенів і modtoken)"
-    echo "    2) Підключити / налаштувати всі виявлені агенти на цьому ПК"
-    echo "    3) Підключити окремий агент (Claude Code / Codex / Antigravity)"
-    echo "    4) Діагностика (doctor: перевірка сервера, версій, хуків і помилок)"
-    echo "    5) Змінити сервер або токен пристрою"
+    echo "    1) Оновити все (перевірити токени, оновити плагіни, хуки, OTLP і modtoken)"
+    echo "    2) Підключити / налаштувати агента (список знайдених на ПК)"
+    echo "    3) Оновити токен (вставити новий з дашборду й застосувати до всіх агентів)"
+    echo "    4) Діагностика (doctor: сервер, версії, хуки й помилки)"
+    echo "    5) Змінити сервер (скинути збережений сервер і токен)"
     echo "    0) Вихід"
     printf "\n  Ваш вибір [1-5, 0]: "
     local ch=""
@@ -484,19 +643,8 @@ interactive_menu() {
     echo ""
     case "$ch" in
       1) cmd_update; echo "" ;;
-      2) cmd_install all; echo "" ;;
-      3)
-        printf "  Який агент підключити? (1 = Claude Code, 2 = Codex, 3 = Antigravity): "
-        local ach=""
-        read_tty ach || break
-        case "$ach" in
-          1|claude)      cmd_install claude ;;
-          2|codex)       cmd_install codex ;;
-          3|antigravity) cmd_install antigravity ;;
-          *) echo "  Невірний вибір." ;;
-        esac
-        echo ""
-        ;;
+      2) menu_connect; echo "" ;;
+      3) cmd_renew; echo "" ;;
       4) cmd_doctor; echo "" ;;
       5)
         SITE=""; TOKEN=""
@@ -524,9 +672,12 @@ case "$CMD" in
       echo "Використання: modtoken token https://<сайт> <токен>"
       exit 1
     fi
-    save_credentials "$1" "$2"
-    ensure_cli_installed
-    echo "Токен збережено в $MT_CFG"
+    cmd_renew "$2" "$1"
+    ;;
+  renew)
+    # modtoken renew [<new token> [https://site]]
+    shift
+    cmd_renew "${1:-}" "${2:-}"
     ;;
   https://*|http://*)
     # Shorthand: modtoken https://site <token> -> saves token & installs all detected agents
@@ -538,7 +689,7 @@ case "$CMD" in
     fi
     ;;
   *)
-    echo "Використання: modtoken [status|update|doctor|install [all|claude|codex|antigravity]|token <сайт> <токен>]"
+    echo "Використання: modtoken [status|update|doctor|install [all|claude|codex|antigravity]|renew [токен]|token <сайт> <токен>]"
     exit 1
     ;;
 esac

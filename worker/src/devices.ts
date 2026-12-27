@@ -278,13 +278,16 @@ const LEGACY_AUTO_RESET: Readonly<Record<string, { agent: (typeof PROVIDERS)[num
  * (`<agent>-<place>`) so each sits in its right agent group and auto-updates to `<agent>-<hostname>` on next connection.
  */
 export async function autoConsolidateDevices(
-  env: Env, email: string, rows: { id: string; name: string; revoked?: unknown; created_at?: unknown }[],
+  env: Env, email: string, rows: { id: string; name: string; revoked?: unknown; created_at?: unknown; last_seen?: unknown }[],
+  now = Date.now(),
 ): Promise<boolean> {
   const byName = new Map(rows.map(r => [r.name, r]))
   let changed = false
 
   // `<agent>-<host>-N` next to an existing `<agent>-<host>`: the same machine set up again (an older rule numbered it instead of joining it).
-  // The numbered one holds the live token, the plain one the history: merge them into the plain one, keeping the live token. Revoked ones stay.
+  // Merged into the plain one. The LIVE token is the one that sent last: a numbered device that never sent anything must not take the token
+  // over from a plain one that works. A numbered device younger than a day that never sent is left alone (its token may be about to be installed).
+  const seenAt = (r: { last_seen?: unknown }): string => (typeof r.last_seen === 'string' ? r.last_seen : '')
   const lowerNames = new Map(rows.map(r => [r.name.trim().toLowerCase(), r]))
   const dups = rows
     .filter(r => !r.revoked && /^(claude|codex|antigravity)-.+-\d+$/i.test(r.name.trim()))
@@ -294,7 +297,10 @@ export async function autoConsolidateDevices(
     if (!m || /^(windows|linux|cloud)$/i.test(m[2])) continue
     const keep = lowerNames.get(m[1].toLowerCase())
     if (!keep || keep.id === dup.id) continue
-    if (await mergeDevices(env, email, keep.id, dup.id, { takeToken: true })) {
+    const created = Date.parse(String(dup.created_at ?? ''))
+    if (!seenAt(dup) && seenAt(keep) && Number.isFinite(created) && now - created < 86_400_000) continue
+    const takeToken = !seenAt(keep) || seenAt(dup) > seenAt(keep)
+    if (await mergeDevices(env, email, keep.id, dup.id, { takeToken })) {
       byName.delete(dup.name)
       lowerNames.delete(dup.name.trim().toLowerCase())
       changed = true

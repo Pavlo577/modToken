@@ -397,3 +397,11 @@ test('antigravity statusline: preserves individual model pools alongside five_ho
     assert.equal(kinds.find(l => l.kind === 'gemini_4_argon_weekly')?.percentUsed, 10)
   } finally { srv.close() }
 })
+
+test('antigravity ps1 hooks: no bare (if ...) expression (breaks Windows PowerShell), and a catch leaves a trace in last-error.txt', () => {
+  for (const f of ['activity.ps1', 'statusline.ps1']) {
+    const src = readFileSync(new URL(`../mods/antigravity-tracker/hooks/${f}`, import.meta.url), 'utf8')
+    assert.equal(/(^|[^$])\(\s*if\s*\(/m.test(src), false, `${f}: use $(if ...), not (if ...)`)
+    assert.ok(src.includes("'last-error.txt'"), `${f}: the final catch writes last-error.txt`)
+  }
+})
