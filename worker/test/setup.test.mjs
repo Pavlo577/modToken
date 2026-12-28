@@ -6,7 +6,8 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { antigravityInstallPs, antigravityInstallSh, cloudEnv, cloudScript, codexInstallPs, codexInstallSh, codexToml, guessSetup, setupPlan, pcInstallPs, pcInstallSh, settingsJson, setupEnv, shellEnv } from '../web/lib/setup.ts'
-import { autoConsolidateDevices, autoDeviceName, hostDeviceName, isAutoDeviceName, syncAgentDevice } from '../src/devices.ts'
+import { autoConsolidateDevices, autoDeviceName, hostDeviceName, isAutoDeviceName, machineOfName, maybeAutoNameDevice, mergeDevices } from '../src/devices.ts'
+import { authDevice, splitToken } from '../src/otlp-ingest.ts'
 
 test('setup: the logs endpoint, the JSON protocol and the token header', () => {
   const env = setupEnv('https://track.example.test/', 'tok123')
@@ -176,88 +177,6 @@ test('setup: a device shown again gets its last choice, else what its data and n
   assert.deepEqual(guessSetup('box', ['claude', 'codex'], { agent: 'nope' }, def), def) // unknown saved values and two agents: the defaults
 })
 
-test('setup: autoDeviceName and hostDeviceName build unique names and never overwrite custom names', () => {
-  assert.equal(autoDeviceName('claude', 'windows', []), 'claude-windows')
-  assert.equal(autoDeviceName('claude', 'windows', ['claude-windows']), 'claude-windows-2')
-  assert.equal(autoDeviceName('codex', 'windows', ['CODEX-WINDOWS', 'codex-windows-2']), 'codex-windows-3')
-  assert.equal(isAutoDeviceName('claude-windows'), true)
-  assert.equal(isAutoDeviceName('antigravity-linux-2'), true)
-  assert.equal(isAutoDeviceName('my-custom-pc'), false)
-  assert.equal(hostDeviceName('claude-windows', 'claude', 'DESKTOP-IOOOI.local', []), 'claude-DESKTOP-IOOOI')
-  assert.equal(hostDeviceName('claude-windows-2', 'claude', 'DESKTOP-IOOOI', ['claude-DESKTOP-IOOOI']), 'claude-DESKTOP-IOOOI-2')
-  assert.equal(hostDeviceName('my-custom-pc', 'claude', 'DESKTOP-IOOOI', []), null)
-  assert.equal(hostDeviceName('claude-linux', 'claude', 'localhost', []), null)
-})
-
-test('setup: autoConsolidateDevices merges legacy duplicates (linux-lekh-h + home-le -> linux-le-h, win-pk-h codex -> win-pk-h-codex) and resets names to auto-placeholders', async () => {
-  const rows = [
-    { id: 'd-linux-active', name: 'linux-le-h', last_seen: '2026-11-22T17:07:00.000Z', otlp_since: '2026-10-29T10:00:00.000Z' },
-    { id: 'd-linux-dup1', name: 'linux-lekh-h', last_seen: null, otlp_since: null },
-    { id: 'd-linux-dup2', name: 'home-le', last_seen: null, otlp_since: null },
-    { id: 'd-codex-active', name: 'win-pk-h-codex', last_seen: '2026-11-22T15:16:00.000Z', otlp_since: '2026-10-30T10:00:00.000Z' },
-    { id: 'd-codex-old', name: 'win-pk-h codex', last_seen: '2026-10-29T21:43:00.000Z', otlp_since: '2026-10-29T20:00:00.000Z' },
-    { id: 'd-win-claude', name: 'win-pk-h', last_seen: '2026-11-22T14:34:00.000Z', otlp_since: null },
-    { id: 'd-cloud', name: 'cloud-cc', last_seen: '2026-11-22T15:43:00.000Z', otlp_since: null },
-    { id: 'd-win-agy', name: 'win-agy', last_seen: null, otlp_since: null },
-    { id: 'd-lin-agy', name: 'agy-lekh', last_seen: '2026-11-22T18:08:00.000Z', otlp_since: null },
-  ]
-  const deleted = new Set()
-  const renamed = new Map()
-  const env = {
-    DB: {
-      prepare(sql) {
-        return {
-          sql,
-          args: [],
-          bind(...args) { this.args = args; return this },
-          async all() {
-            if (this.sql.includes('WHERE user_email = ? AND id IN (?, ?)')) {
-              const [, a, b] = this.args
-              return { results: rows.filter(r => !deleted.has(r.id) && (r.id === a || r.id === b)) }
-            }
-            return { results: [] }
-          },
-          async run() {
-            if (this.sql.startsWith('UPDATE devices SET name = ?')) {
-              const [nextName, id] = this.args
-              renamed.set(id, nextName)
-              const r = rows.find(x => x.id === id)
-              if (r) r.name = nextName
-            }
-            return { meta: { changes: 1 } }
-          },
-        }
-      },
-      async batch(stmts) {
-        for (const s of stmts) {
-          if (s.sql.startsWith('DELETE FROM devices WHERE id = ?')) deleted.add(s.args[0])
-        }
-        return []
-      },
-    },
-  }
-  const changed = await autoConsolidateDevices(env, 'u@example.com', rows.map(r => ({ id: r.id, name: r.name })))
-  assert.equal(changed, true)
-  assert.deepEqual([...deleted].sort(), ['d-codex-old', 'd-linux-dup1', 'd-linux-dup2'])
-  assert.equal(renamed.get('d-linux-active'), 'claude-linux')
-  assert.equal(renamed.get('d-win-claude'), 'claude-windows')
-  assert.equal(renamed.get('d-cloud'), 'claude-cloud')
-  assert.equal(renamed.get('d-codex-active'), 'codex-windows')
-  assert.equal(renamed.get('d-win-agy'), 'antigravity-windows')
-  assert.equal(renamed.get('d-lin-agy'), 'antigravity-linux')
-  // Second run is a 0-change no-op when no resolved hostname is present
-  const activeRows = rows.filter(r => !deleted.has(r.id)).map(r => ({ id: r.id, name: r.name }))
-  assert.equal(await autoConsolidateDevices(env, 'u@example.com', activeRows), false)
-
-  // Once one Windows device has resolved its hostname (e.g. claude-KOTUS), autoConsolidateDevices propagates KOTUS to remaining *-windows placeholders
-  const winRow = rows.find(r => r.id === 'd-win-claude')
-  winRow.name = 'claude-KOTUS'
-  const withHostRows = rows.filter(r => !deleted.has(r.id)).map(r => ({ id: r.id, name: r.name }))
-  assert.equal(await autoConsolidateDevices(env, 'u@example.com', withHostRows), true)
-  assert.equal(renamed.get('d-codex-active'), 'codex-KOTUS')
-  assert.equal(renamed.get('d-win-agy'), 'antigravity-KOTUS')
-})
-
 test('setup: modtoken.sh auto-discovers existing token on PC, updates all detected agents, runs doctor, and never prints full token', () => {
   const root = mkdtempSync(join(tmpdir(), 'tt-modtoken-'))
   const mtHome = join(root, 'mt'), binDir = join(root, 'bin')
@@ -303,142 +222,6 @@ test('setup: modtoken.sh auto-discovers existing token on PC, updates all detect
   assert.ok(doc.stdout.includes('Діагностика (doctor):'))
 })
 
-test('setup: syncAgentDevice keeps matching agent token, syncs existing sibling device token, and creates missing agent device', async () => {
-  const rows = [
-    { id: 'd-claude-win', name: 'claude-KOTUS', project_mode: 'name', revoked: 0 },
-    { id: 'd-agy-win', name: 'antigravity-windows', project_mode: 'name', revoked: 0 },
-  ]
-  const env = {
-    DB: {
-      prepare(sql) {
-        return {
-          bind(...args) {
-            return {
-              async all() {
-                return { results: rows.map(r => ({ ...r })) }
-              },
-              async first() {
-                if (sql.includes('UPDATE devices SET token_hash = ?')) {
-                  const id = args[1]
-                  const row = rows.find(r => r.id === id)
-                  return row ? { name: row.name } : null
-                }
-                return null
-              },
-              async run() {
-                if (sql.startsWith('UPDATE devices SET name = ?')) {
-                  const [nextName, id] = args
-                  const row = rows.find(r => r.id === id)
-                  if (row) row.name = nextName
-                } else if (sql.startsWith('INSERT INTO devices')) {
-                  const [id, , name, , , project_mode] = args
-                  rows.push({ id, name, project_mode, revoked: 0 })
-                }
-                return { meta: { changes: 1 } }
-              },
-            }
-          },
-        }
-      },
-    },
-  }
-
-  // 1. Same agent (claude-KOTUS syncing agent=claude): keeps existing token (no token rotation) and propagates KOTUS to antigravity-windows
-  const r1 = await syncAgentDevice(env, { id: 'd-claude-win', user_email: 'u@example.com', name: 'claude-KOTUS' }, 'claude', 'KOTUS', 'windows')
-  assert.equal(r1.device, 'claude-KOTUS')
-  assert.equal(r1.token, undefined)
-  assert.equal(rows.find(r => r.id === 'd-agy-win').name, 'antigravity-KOTUS')
-
-  // 2. Sibling agent with existing device in D1 (claude-KOTUS syncing agent=antigravity): issues synced token for antigravity-KOTUS
-  const r2 = await syncAgentDevice(env, { id: 'd-claude-win', user_email: 'u@example.com', name: 'claude-KOTUS' }, 'antigravity', 'KOTUS', 'windows')
-  assert.equal(r2.device, 'antigravity-KOTUS')
-  assert.equal(typeof r2.token, 'string')
-  assert.equal(r2.token.length, 64)
-
-  // 3. Sibling agent without existing device on that OS/host (claude-KOTUS syncing agent=codex on KOTUS): creates codex-KOTUS and returns token
-  const r3 = await syncAgentDevice(env, { id: 'd-claude-win', user_email: 'u@example.com', name: 'claude-KOTUS' }, 'codex', 'KOTUS', 'windows')
-  assert.equal(r3.device, 'codex-KOTUS')
-  assert.equal(typeof r3.token, 'string')
-  assert.equal(r3.token.length, 64)
-  assert.ok(rows.some(r => r.name === 'codex-KOTUS'))
-})
-
-// A fake D1 that records every statement; `devices` answers the two SELECTs the device code makes.
-function fakeDevicesDb(devices) {
-  const log = []
-  const stmt = sql => ({
-    sql, args: [],
-    bind(...a) { this.args = a; return this },
-    async all() {
-      if (sql.includes('token_hash FROM devices WHERE user_email = ? AND id IN')) {
-        const [, a, b] = this.args
-        return { results: devices.filter(d => d.id === a || d.id === b) }
-      }
-      if (sql.startsWith('SELECT id, name FROM devices WHERE user_email = ?')) return { results: devices.map(({ id, name }) => ({ id, name })) }
-      return { results: [] }
-    },
-    async run() { log.push(this); return { meta: { changes: 1 } } },
-  })
-  return { log, env: { DB: { prepare: stmt, async batch(stmts) { log.push(...stmts); return [] } } } }
-}
-
-test('devices: a reinstalled machine joins its existing device and takes over the new token (no -2 duplicate)', async () => {
-  const { maybeAutoNameDevice } = await import('../src/devices.ts')
-  const { env, log } = fakeDevicesDb([
-    { id: 'old', name: 'claude-KOTUS', last_seen: '2026-10-01T00:00:00Z', otlp_since: null, token_hash: 'old-hash' },
-    { id: 'fresh', name: 'claude-windows', last_seen: null, otlp_since: null, token_hash: 'fresh-hash' },
-  ])
-  const dev = { id: 'fresh', user_email: 'u@example.com', name: 'claude-windows' }
-  await maybeAutoNameDevice(env, dev, 'claude', 'kotus.local')
-  assert.deepEqual({ id: dev.id, name: dev.name }, { id: 'old', name: 'claude-KOTUS' }, 'the request carries on as the old device')
-  const sqls = log.map(s => s.sql)
-  assert.ok(sqls.some(q => q.startsWith('DELETE FROM devices WHERE id = ?')))
-  const take = log.find(s => s.sql.startsWith('UPDATE devices SET token_hash = ?'))
-  assert.deepEqual(take.args, ['fresh-hash', 'old', 'u@example.com'])
-  assert.ok(sqls.indexOf(take.sql) > sqls.findIndex(q => q.startsWith('DELETE FROM devices WHERE id = ?')), 'token moves after the source row is gone')
-  assert.equal(sqls.some(q => q.startsWith('UPDATE devices SET name = ?')), false, 'no renaming to -2')
-})
-
-test('devices: another agent or a custom name is never merged', async () => {
-  const { maybeAutoNameDevice } = await import('../src/devices.ts')
-  const a = fakeDevicesDb([
-    { id: 'old', name: 'codex-KOTUS', token_hash: 'h1' }, { id: 'fresh', name: 'claude-windows', token_hash: 'h2' },
-  ])
-  const dev = { id: 'fresh', user_email: 'u@example.com', name: 'claude-windows' }
-  await maybeAutoNameDevice(a.env, dev, 'claude', 'KOTUS')
-  assert.equal(dev.id, 'fresh')
-  assert.ok(a.log.some(s => s.sql.startsWith('UPDATE devices SET name = ?') && s.args[0] === 'claude-KOTUS'))
-  const b = fakeDevicesDb([
-    { id: 'old', name: 'claude-KOTUS', token_hash: 'h1' }, { id: 'mine', name: 'my laptop', token_hash: 'h2' },
-  ])
-  const own = { id: 'mine', user_email: 'u@example.com', name: 'my laptop' }
-  await maybeAutoNameDevice(b.env, own, 'claude', 'KOTUS')
-  assert.equal(own.id, 'mine')
-  assert.equal(b.log.some(s => s.sql.startsWith('DELETE FROM devices')), false)
-})
-
-test('devices: existing <agent>-<host>-N duplicates are merged into <agent>-<host> with the live token; revoked ones and placeholders stay', async () => {
-  const { env, log } = fakeDevicesDb([
-    { id: 'b1', name: 'claude-brolafkodev', token_hash: 'dead1' }, { id: 'b2', name: 'claude-brolafkodev-2', token_hash: 'live2' },
-    { id: 'k1', name: 'claude-KOTUS', token_hash: 'dead3' }, { id: 'k2', name: 'claude-KOTUS-2', token_hash: 'live4' },
-    { id: 'r1', name: 'codex-PC', token_hash: 'x' }, { id: 'r2', name: 'codex-PC-2', token_hash: 'y' },
-    { id: 'p1', name: 'claude-linux', token_hash: 'p1' }, { id: 'p2', name: 'claude-linux-2', token_hash: 'p2' },
-    { id: 'o1', name: 'claude-solo-2', token_hash: 'z' },
-  ])
-  const rows = [
-    { id: 'b1', name: 'claude-brolafkodev' }, { id: 'b2', name: 'claude-brolafkodev-2', created_at: '2026-12-21' },
-    { id: 'k1', name: 'claude-KOTUS' }, { id: 'k2', name: 'claude-KOTUS-2', created_at: '2026-12-21' },
-    { id: 'r1', name: 'codex-PC' }, { id: 'r2', name: 'codex-PC-2', revoked: 1 },
-    { id: 'p1', name: 'claude-linux' }, { id: 'p2', name: 'claude-linux-2' },
-    { id: 'o1', name: 'claude-solo-2' },
-  ]
-  assert.equal(await autoConsolidateDevices(env, 'u@example.com', rows), true)
-  const takes = log.filter(s => s.sql.startsWith('UPDATE devices SET token_hash = ?')).map(s => s.args.slice(0, 2))
-  assert.deepEqual(takes, [['live2', 'b1'], ['live4', 'k1']])
-  const deleted = log.filter(s => s.sql.startsWith('DELETE FROM devices WHERE id = ?')).map(s => s.args[0]).sort()
-  assert.deepEqual(deleted, ['b2', 'k2'])
-})
-
 test('modtoken renew: both CLIs have it, new token wins over the agents\' own dead ones, ps1 stays ASCII', () => {
   const sh = readFileSync(new URL('../scripts/modtoken.sh', import.meta.url), 'utf8')
   const ps = readFileSync(new URL('../scripts/modtoken.ps1', import.meta.url))
@@ -460,21 +243,6 @@ test('modtoken renew (sh): saves the new token and writes it to the agent config
   const settings = readFileSync(join(claudeDir, 'settings.json'), 'utf8')
   assert.ok(settings.includes(newTok) && !settings.includes(deadTok), r.stdout + r.stderr)
   assert.equal(JSON.parse(readFileSync(join(mtHome, 'config.json'), 'utf8')).token, newTok)
-})
-
-test('devices: a numbered duplicate that never sent does not take the token of a working device; a fresh one is left alone', async () => {
-  const { env, log } = fakeDevicesDb([
-    { id: 'k1', name: 'claude-KOTUS', token_hash: 'live' }, { id: 'k2', name: 'claude-KOTUS-2', token_hash: 'unused' },
-    { id: 'n1', name: 'codex-NEW', token_hash: 'a' }, { id: 'n2', name: 'codex-NEW-2', token_hash: 'b' },
-  ])
-  const now = Date.parse('2026-12-27T12:00:00Z')
-  const rows = [
-    { id: 'k1', name: 'claude-KOTUS', last_seen: '2026-12-25T01:54:00Z' }, { id: 'k2', name: 'claude-KOTUS-2', created_at: '2026-12-21T10:00:00Z', last_seen: null },
-    { id: 'n1', name: 'codex-NEW', last_seen: '2026-12-26T01:00:00Z' }, { id: 'n2', name: 'codex-NEW-2', created_at: '2026-12-27T08:00:00Z', last_seen: null },
-  ]
-  assert.equal(await autoConsolidateDevices(env, 'u@example.com', rows, now), true)
-  assert.equal(log.some(s => s.sql.startsWith('UPDATE devices SET token_hash = ?')), false, 'the working token stays')
-  assert.deepEqual(log.filter(s => s.sql.startsWith('DELETE FROM devices WHERE id = ?')).map(s => s.args[0]), ['k2'])
 })
 
 test('modtoken menu: update verifies tokens and offers the renewal, connect lists agents alphabetically with their state', () => {
@@ -510,4 +278,116 @@ test('modtoken update (sh): a dead token is reported and the renewal is offered 
     assert.ok(readFileSync(join(root, 'c', 'settings.json'), 'utf8').includes(GOOD))
     assert.equal(renewed.includes(GOOD), false, 'full token never printed')
   } finally { srv.close() }
+})
+
+test('devices: placeholders and computer names; an agent prefix is no part of the computer', () => {
+  assert.equal(autoDeviceName('claude', 'windows', []), 'windows')
+  assert.equal(autoDeviceName('codex', 'windows', ['WINDOWS']), 'windows-2')
+  assert.equal(autoDeviceName('antigravity', 'nowhere', ['linux']), 'linux-2')
+  for (const n of ['windows', 'linux-2', 'cloud', 'claude-windows', 'antigravity-linux-2']) assert.equal(isAutoDeviceName(n), true, n)
+  for (const n of ['my-custom-pc', 'KOTUS', 'claude-KOTUS']) assert.equal(isAutoDeviceName(n), false, n)
+  assert.equal(hostDeviceName('windows', 'claude', 'DESKTOP-IOOOI.local', []), 'DESKTOP-IOOOI')
+  assert.equal(hostDeviceName('windows-2', 'codex', 'DESKTOP-IOOOI', ['DESKTOP-IOOOI']), 'DESKTOP-IOOOI-2')
+  assert.equal(hostDeviceName('my-custom-pc', 'claude', 'DESKTOP-IOOOI', []), null)
+  assert.equal(hostDeviceName('linux', 'claude', 'localhost', []), null)
+  assert.equal(machineOfName('claude-KOTUS'), 'KOTUS')
+  assert.equal(machineOfName('KOTUS'), 'KOTUS')
+  assert.equal(machineOfName('windows'), null)
+  assert.equal(machineOfName('claude-linux-2'), null)
+})
+
+// A fake D1 that records every statement. `devices` answers the SELECTs the device code makes; `failOn` makes a batch with such a table fail.
+function fakeDevicesDb(devices, failOn = '') {
+  const log = []
+  const stmt = sql => ({
+    sql, args: [],
+    bind(...a) { this.args = a; return this },
+    async all() {
+      if (sql.includes('token_hash, revoked FROM devices WHERE user_email = ? AND id IN')) {
+        const [, a, b] = this.args
+        return { results: devices.filter(d => d.id === a || d.id === b) }
+      }
+      if (sql.startsWith('SELECT id, name FROM devices WHERE user_email = ?')) return { results: devices.map(({ id, name }) => ({ id, name })) }
+      return { results: [] }
+    },
+    async run() { log.push(this); return { meta: { changes: 1 } } },
+  })
+  return { log, env: { DB: { prepare: stmt, async batch(stmts) { if (failOn && stmts.some(x => x.sql.includes(failOn))) throw new Error('no such table'); log.push(...stmts); return [] } } } }
+}
+const mergedInto = (log, id) => log.filter(s => s.sql.startsWith('INSERT OR REPLACE INTO device_tokens') && s.args[1] === id).map(s => s.args[0])
+const deletedDevices = log => log.filter(s => s.sql.startsWith('DELETE FROM devices WHERE id = ?')).map(s => s.args[0]).sort()
+
+test('devices: a new token of a known computer joins its device, nothing is renamed to -2', async () => {
+  const { env, log } = fakeDevicesDb([
+    { id: 'old', name: 'claude-KOTUS', token_hash: 'old-hash' }, { id: 'fresh', name: 'windows', token_hash: 'fresh-hash' },
+  ])
+  const dev = { id: 'fresh', user_email: 'u@example.com', name: 'windows' }
+  await maybeAutoNameDevice(env, dev, 'codex', 'kotus.local')
+  assert.deepEqual({ id: dev.id, name: dev.name }, { id: 'old', name: 'KOTUS' })
+  assert.deepEqual(mergedInto(log, 'old'), ['fresh-hash'])
+  assert.deepEqual(deletedDevices(log), ['fresh'])
+  assert.equal(log.some(s => s.sql.startsWith('UPDATE devices SET token_hash')), false)
+  assert.ok(log.some(s => s.sql.startsWith('UPDATE devices SET name = ?') && s.args[0] === 'KOTUS' && s.args[1] === 'old'))
+})
+
+test('devices: a new computer is named after its host; a custom name is left alone', async () => {
+  const a = fakeDevicesDb([{ id: 'x', name: 'claude-vm', token_hash: 'h1' }, { id: 'fresh', name: 'linux', token_hash: 'h2' }])
+  const dev = { id: 'fresh', user_email: 'u@example.com', name: 'linux' }
+  await maybeAutoNameDevice(a.env, dev, 'claude', 'BOX')
+  assert.deepEqual({ id: dev.id, name: dev.name }, { id: 'fresh', name: 'BOX' })
+  assert.deepEqual(deletedDevices(a.log), [])
+  const b = fakeDevicesDb([{ id: 'old', name: 'KOTUS', token_hash: 'h1' }, { id: 'mine', name: 'my laptop', token_hash: 'h2' }])
+  const own = { id: 'mine', user_email: 'u@example.com', name: 'my laptop' }
+  await maybeAutoNameDevice(b.env, own, 'claude', 'KOTUS')
+  assert.equal(own.id, 'mine')
+  assert.equal(b.log.length, 0)
+})
+
+test('devices: a merge works before migration 0019 (no device_tokens table), and a revoked token is not passed on', async () => {
+  const a = fakeDevicesDb([{ id: 'old', name: 'KOTUS', token_hash: 'a' }, { id: 'fresh', name: 'windows', token_hash: 'b' }], 'device_tokens')
+  const dev = { id: 'fresh', user_email: 'u@example.com', name: 'windows' }
+  await maybeAutoNameDevice(a.env, dev, 'claude', 'KOTUS')
+  assert.equal(dev.id, 'old')
+  assert.deepEqual(deletedDevices(a.log), ['fresh'])
+  assert.deepEqual(mergedInto(a.log, 'old'), [])
+  const b = fakeDevicesDb([{ id: 'old', name: 'KOTUS', token_hash: 'a' }, { id: 'rev', name: 'claude-KOTUS-2', token_hash: 'b', revoked: 1 }])
+  assert.equal(await mergeDevices(b.env, 'u@example.com', 'old', 'rev'), true)
+  assert.deepEqual(mergedInto(b.log, 'old'), [])
+})
+
+test('devices: the devices of one computer become one named after it, every old token keeps working, other devices stay', async () => {
+  const devices = [
+    { id: 'k1', name: 'claude-KOTUS', token_hash: 't1' }, { id: 'k2', name: 'codex-KOTUS', token_hash: 't2' },
+    { id: 'k3', name: 'antigravity-KOTUS', token_hash: 't3' }, { id: 'k4', name: 'claude-KOTUS-2', token_hash: 't4' },
+    { id: 'v1', name: 'claude-vm', token_hash: 't5' }, { id: 'p1', name: 'windows', token_hash: 't6' },
+    { id: 'r1', name: 'codex-PC', token_hash: 't7', revoked: 1 }, { id: 'r2', name: 'claude-PC', token_hash: 't8' },
+    { id: 'c1', name: 'my laptop', token_hash: 't9' },
+  ]
+  const { env, log } = fakeDevicesDb(devices)
+  const rows = [
+    { id: 'k1', name: 'claude-KOTUS', last_seen: '2026-12-25T00:00:00Z' }, { id: 'k2', name: 'codex-KOTUS', last_seen: '2026-12-27T00:00:00Z' },
+    { id: 'k3', name: 'antigravity-KOTUS', last_seen: '2026-12-20T00:00:00Z' }, { id: 'k4', name: 'claude-KOTUS-2', last_seen: '2026-12-28T00:00:00Z' },
+    { id: 'v1', name: 'claude-vm', last_seen: '2026-12-01T00:00:00Z' }, { id: 'p1', name: 'windows' },
+    { id: 'r1', name: 'codex-PC', revoked: 1 }, { id: 'r2', name: 'claude-PC' }, { id: 'c1', name: 'my laptop' },
+  ]
+  assert.equal(await autoConsolidateDevices(env, 'u@example.com', rows), true)
+  assert.deepEqual(deletedDevices(log), ['k1', 'k3', 'k4'])
+  assert.deepEqual(mergedInto(log, 'k2').sort(), ['t1', 't3', 't4'])
+  const renames = log.filter(s => s.sql.startsWith('UPDATE devices SET name = ?')).map(s => [s.args[1], s.args[0]]).sort()
+  assert.deepEqual(renames, [['k2', 'KOTUS'], ['r2', 'PC'], ['v1', 'vm']])
+  const left = [{ id: 'k2', name: 'KOTUS' }, { id: 'v1', name: 'vm' }, { id: 'p1', name: 'windows' }]
+  assert.equal(await autoConsolidateDevices(env, 'u@example.com', left), false)
+})
+
+test('tokens: an optional agent prefix is not part of the secret; a merged device token is found through device_tokens', async () => {
+  assert.deepEqual(splitToken('codex_abc123'), { secret: 'abc123', agent: 'codex' })
+  assert.deepEqual(splitToken('Claude_abc123'), { secret: 'abc123', agent: 'claude' })
+  assert.deepEqual(splitToken('abc123'), { secret: 'abc123', agent: null })
+  assert.deepEqual(splitToken('ttr_abc123'), { secret: 'ttr_abc123', agent: null })
+  const seen = []
+  const first = sql => async () => { seen.push(sql.includes('device_tokens') ? 'alias' : 'device'); return sql.includes('device_tokens') ? { id: 'd1', user_email: 'u@example.com', name: 'KOTUS' } : null }
+  const env = { DB: { prepare: sql => ({ bind: () => ({ first: first(sql) }) }) } }
+  const dev = await authDevice(new Request('https://x.test/v1/limits', { headers: { 'x-device-token': 'codex_old-secret' } }), env)
+  assert.deepEqual(dev, { id: 'd1', user_email: 'u@example.com', name: 'KOTUS', agent: 'codex' })
+  assert.deepEqual(seen, ['device', 'alias'])
 })

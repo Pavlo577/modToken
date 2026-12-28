@@ -1,7 +1,7 @@
 // Admin routes about devices: list, add (the token is shown once), a new token for a device, what the mod may send about projects, revoke,
 // and delete (`?purge=1`: the device and all it sent).
 import { PROJECT_MODES } from '../activity.ts'
-import { PROVIDERS, autoConsolidateDevices, autoDeviceName, createDevice, deleteDevice, mergeDevices, newDeviceToken } from '../devices.ts'
+import { PROVIDERS, autoDeviceName, consolidateUserDevices, createDevice, deleteDevice, mergeDevices, newDeviceToken } from '../devices.ts'
 import { pluginLogRead } from '../pluginlog.ts'
 import { json, str, text } from '../util.ts'
 import type { Routes } from './context.ts'
@@ -26,9 +26,7 @@ export const deviceRoutes: Routes = async ({ req, env, email, path }) => {
               ${PROVIDERS.map(p => `(SELECT MAX(t.ts) FROM token_events t WHERE t.device_id = devices.id AND t.provider = '${p}') AS seen_${p}`).join(', ')}
        FROM devices WHERE user_email = ? ORDER BY (last_seen IS NOT NULL) ASC, last_seen DESC, created_at DESC`
     let { results } = await env.DB.prepare(query).bind(email).all<Record<string, unknown>>()
-    if (await autoConsolidateDevices(env, email, results.map(r => ({ id: String(r.id), name: String(r.name), revoked: r.revoked, created_at: r.created_at, last_seen: r.last_seen })))) {
-      results = (await env.DB.prepare(query).bind(email).all<Record<string, unknown>>()).results
-    }
+    if (await consolidateUserDevices(env, email)) results = (await env.DB.prepare(query).bind(email).all<Record<string, unknown>>()).results
     // per agent: when it last sent from the device (one index entry each: device_id, provider, ts)
     return json(sortDevices(results.map(row => {
       const d: Record<string, unknown> = {}, seen: Record<string, string> = {}

@@ -31,6 +31,7 @@ TOKEN=""
 TOKEN_SOURCE=""
 FORCE_TOKEN=0   # set by `modtoken renew`: every agent starts from the new PC token, not from the (possibly dead) one in its own config
 SYNC_CODE=""
+PC_OK=""        # 1 when the PC token works: then every agent on this computer gets that one token (one token per computer)
 
 mask_token() {
   local t="${1:-}"
@@ -261,7 +262,7 @@ agent_own_credentials() {
 
 agent_credentials() {
   local agent="$1" own=""
-  if [ "$FORCE_TOKEN" = 1 ]; then
+  if [ "$FORCE_TOKEN" = 1 ] || [ "$PC_OK" = 1 ]; then
     printf '%s %s\n' "$SITE" "$TOKEN"
     return
   fi
@@ -366,6 +367,9 @@ cmd_install() {
     prompt_credentials_if_missing || return 1
   fi
   ensure_cli_installed
+  if [ -z "$PC_OK" ] && [ -n "$TOKEN" ]; then
+    if [ "$(token_http_code "$SITE" "$TOKEN")" = "200" ]; then PC_OK=1; else PC_OK=0; fi
+  fi
 
   case "$target" in
     claude|codex|antigravity)
@@ -420,7 +424,7 @@ verify_tokens() {
   if [ -n "$TOKEN" ]; then
     pc_code=$(token_http_code "$SITE" "$TOKEN")
     case "$pc_code" in
-      200) echo "    [✓] Токен ПК активний ($(mask_token "$TOKEN"))" ;;
+      200) echo "    [✓] Токен ПК активний ($(mask_token "$TOKEN"))"; PC_OK=1 ;;
       401) echo "    [✗] Токен ПК неактивний (HTTP 401): відкликано або замінено" ;;
       *)   echo "    [!] Сервер $SITE недоступний (HTTP $pc_code): перевірити токен не вдалося" ;;
     esac
@@ -439,7 +443,12 @@ $own
 TOK
     if [ "$own_tok" = "$TOKEN" ]; then c="$pc_code"; else c=$(token_http_code "$own_site" "$own_tok"); fi
     case "$c" in
-      200) echo "    [✓] $label: токен активний ($(mask_token "$own_tok"))" ;;
+      200)
+        if [ "$own_tok" != "$TOKEN" ] && [ "$pc_code" = "200" ]; then
+          echo "    [↻] $label: окремий токен ($(mask_token "$own_tok")) буде замінено єдиним токеном ПК"
+        else
+          echo "    [✓] $label: токен активний ($(mask_token "$own_tok"))"
+        fi ;;
       401)
         if [ "$pc_code" = "200" ]; then
           echo "    [↻] $label: власний токен неактивний, буде замінено токеном ПК"

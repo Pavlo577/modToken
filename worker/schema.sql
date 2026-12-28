@@ -11,6 +11,16 @@ CREATE TABLE IF NOT EXISTS devices (
 );
 CREATE INDEX IF NOT EXISTS devices_user_idx ON devices (user_email);
 
+-- More tokens of one device (migration 0019): the per-agent tokens of a computer whose devices were merged into one. Auth looks here only
+-- when no devices.token_hash matches.
+CREATE TABLE IF NOT EXISTS device_tokens (
+  token_hash TEXT PRIMARY KEY,
+  device_id TEXT NOT NULL,
+  user_email TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS device_tokens_device_idx ON device_tokens (device_id);
+
 -- One row per turn (a prompt and the model calls it caused), made of the OTLP model calls of the device.
 CREATE TABLE IF NOT EXISTS token_events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,

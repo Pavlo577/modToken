@@ -4,7 +4,7 @@
 // context_window?, perm_asks, perm_denied, perm_wait_ms }]. The project (a repository's owner/name, or `h:` and 12 hex characters) is kept only as
 // far as the device's project_mode allows: off keeps none, hash keeps a hash only, name keeps either. Anything else in the body is ignored.
 import type { Env } from './env.ts'
-import { maybeAutoNameDevice, syncAgentDevice } from './devices.ts'
+import { consolidateUserDevices, maybeAutoNameDevice, syncAgentDevice } from './devices.ts'
 import { recordDropped } from './dropped.ts'
 import { authDevice } from './otlp-ingest.ts'
 import { json, text } from './util.ts'
@@ -89,10 +89,10 @@ export async function modConfig(req: Request, env: Env): Promise<Response> {
   const host = url.searchParams.get('host') ?? req.headers.get('x-device-host')
   if (url.searchParams.get('sync') === '1') {
     const synced = await syncAgentDevice(env, dev, agent, host, url.searchParams.get('os'))
-    const project = (PROJECT_MODES as readonly string[]).includes(synced.project ?? '')
-      ? (synced.project as ProjectMode)
-      : await deviceMode(env, dev.id)
-    return json({ project, device: synced.device, ...(synced.token ? { token: synced.token } : {}) })
+    // older per-agent devices of the computer become one; this device may be one of them, so ask again who the token belongs to now
+    const merged = await consolidateUserDevices(env, dev.user_email)
+    const now = merged ? ((await authDevice(req, env)) ?? dev) : dev
+    return json({ project: await deviceMode(env, now.id), device: merged ? now.name : synced.device })
   }
   await maybeAutoNameDevice(env, dev, agent, host)
   return json({ project: await deviceMode(env, dev.id), device: dev.name })

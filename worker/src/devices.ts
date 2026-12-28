@@ -1,14 +1,17 @@
-// Creating devices: one device = one token that an agent's OTLP exporter sends in the `x-device-token` header.
+// Devices: one device = one computer = one token that all its agents (Claude Code, Codex, Antigravity) send in the `x-device-token` header.
+// The agent of a record comes from the record itself (`provider`), never from the token.
 import type { Env } from './env.ts'
 import { randomHex, sha256 } from './util.ts'
 
 export const PROVIDERS = ['claude', 'codex', 'antigravity'] as const
 export const PLACES = ['windows', 'linux', 'cloud'] as const
 
-const AUTO_NAME_RE = /^(claude|codex|antigravity)-(windows|linux|cloud)(-\d+)?$/i
+const AGENT_PREFIX_RE = /^(?:claude|codex|antigravity)-/i
+// a device that has not told its computer's name yet: `windows` / `linux` / `cloud` (older ones: `<agent>-windows`), with a number when taken
+const PLACEHOLDER_RE = /^(?:(?:claude|codex|antigravity)-)?(?:windows|linux|cloud)(?:-\d+)?$/i
 
-/** Returns true when `name` is still an auto-generated `<agent>-<place>(-N)` placeholder. */
-export const isAutoDeviceName = (name: string): boolean => AUTO_NAME_RE.test(name.trim())
+/** True while `name` is an auto-generated placeholder (`windows`, `linux`, `cloud`, older `<agent>-<place>`), not yet the computer's name. */
+export const isAutoDeviceName = (name: string): boolean => PLACEHOLDER_RE.test(name.trim())
 
 function uniqueName(base: string, existingNames: string[]): string {
   const taken = new Set(existingNames.map(n => n.trim().toLowerCase()))
@@ -21,36 +24,36 @@ function uniqueName(base: string, existingNames: string[]): string {
   return `${cleanBase}-${Date.now() % 10000}`
 }
 
-/** Builds a unique default device name (`<agent>-<place>` or `<agent>-<place>-2`) when the user leaves the name blank. */
-export function autoDeviceName(agent: string, place: string, existingNames: string[] = []): string {
-  const a = (PROVIDERS as readonly string[]).includes(agent) ? agent : 'claude'
+/** A unique placeholder name (`linux`, `linux-2`, ...) for a device whose computer is not known yet. The agent does not matter: the token is the computer's. */
+export function autoDeviceName(_agent: string, place: string, existingNames: string[] = []): string {
   const p = (PLACES as readonly string[]).includes(place) ? place : 'linux'
-  return uniqueName(`${a}-${p}`, existingNames)
+  return uniqueName(p, existingNames)
 }
 
-/**
- * The plain `<agent>-<hostname>` name an install script's hostname leads to (no `-2` suffix), or null: the device has a custom name,
- * or the host is missing / unusable. Only a device still carrying its auto-generated `<agent>-<place>` placeholder is ever renamed.
- */
-export function hostBaseName(
-  currentName: string,
-  agent: string | null | undefined,
-  rawHost: string | null | undefined,
-): string | null {
-  if (!isAutoDeviceName(currentName) || typeof rawHost !== 'string') return null
+/** The computer's name a hostname leads to (`KOTUS`, from `kotus.local` etc.), or null when the host is missing or unusable. */
+export function cleanHostName(rawHost: string | null | undefined): string | null {
+  if (typeof rawHost !== 'string') return null
   const firstLabel = rawHost.trim().split('.')[0] ?? ''
   const host = firstLabel.replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 32)
-  if (host.length < 2 || /^localhost$/i.test(host)) return null
-  const prefix = typeof agent === 'string' && (PROVIDERS as readonly string[]).includes(agent)
-    ? agent
-    : currentName.trim().split('-')[0].toLowerCase()
-  return `${prefix}-${host}`
+  return host.length < 2 || /^localhost$/i.test(host) ? null : host
+}
+
+/** The computer a device name stands for: `claude-KOTUS` and `KOTUS` are both `KOTUS`; a placeholder stands for no known computer (null). */
+export function machineOfName(name: string): string | null {
+  const n = name.trim()
+  if (!n || isAutoDeviceName(n)) return null
+  return n.replace(AGENT_PREFIX_RE, '') || null
 }
 
 /**
- * Computes `<agent>-<hostname>` when an install script reports the machine's hostname (`GET /v1/config?agent=...&host=...`),
- * but ONLY if the device still has its auto-generated `<agent>-<place>` placeholder name (never overwrites a custom name).
+ * The computer's name for a device that still has a placeholder name and whose install script or hook reports the machine's hostname
+ * (`GET /v1/config?host=...` or `x-device-host`), without a number. Null for a device that has its own name (never overwritten).
  */
+export function hostBaseName(currentName: string, _agent: string | null | undefined, rawHost: string | null | undefined): string | null {
+  return isAutoDeviceName(currentName) ? cleanHostName(rawHost) : null
+}
+
+/** `hostBaseName` made unique among `existingNames`. */
 export function hostDeviceName(
   currentName: string,
   agent: string | null | undefined,
@@ -62,9 +65,10 @@ export function hostDeviceName(
 }
 
 /**
- * If `dev.name` (or a sibling device on the same OS/place for `dev.user_email`) is still an auto-generated `<agent>-<place>`
- * placeholder and the request supplies a valid machine hostname (via `?host=` or `x-device-host`), upgrades `devices.name` in D1
- * to `<agent>-<hostname>` (and propagates the hostname to sibling `<other_agent>-<place>` placeholders on the same machine).
+ * A device with a placeholder name learns its computer from the hostname a request carries: if the user already has a device for that
+ * computer (`KOTUS`, or an older `claude-KOTUS`), this one joins it (its history stays, the new token also works there), so a reinstalled
+ * or extended computer never makes a duplicate; otherwise the device is named after the computer. A device with a name of its own is left alone.
+ * `dev` is changed in place: after a join the request goes on as the device it joined.
  */
 export async function maybeAutoNameDevice(
   env: Env,
@@ -72,141 +76,52 @@ export async function maybeAutoNameDevice(
   agent: string | null | undefined,
   rawHost: string | null | undefined,
 ): Promise<void> {
-  if (!rawHost) return
-  const placeMatch = /^(?:claude|codex|antigravity)-(windows|linux)(?:-\d+)?$/i.exec(dev.name.trim())
-  const inferredPlace = placeMatch
-    ? (placeMatch[1].toLowerCase() as 'windows' | 'linux')
-    : /[A-Z]{2,}/.test(rawHost.trim().split('.')[0] ?? '') ? 'windows' : 'linux'
-
-  if (!isAutoDeviceName(dev.name)) {
-    // Even if this device was already named (e.g. claude-KOTUS), check if sibling placeholders on the same OS still need the hostname
-    const { results } = await env.DB.prepare('SELECT id, name FROM devices WHERE user_email = ?').bind(dev.user_email).all<{ id: string; name: string }>()
-    const siblings = results.filter(r => new RegExp(`^(claude|codex|antigravity)-${inferredPlace}(-\\d+)?$`, 'i').test(r.name.trim()))
-    if (!siblings.length) return
-    const taken = results.map(r => r.name)
-    for (const sib of siblings) {
-      const sibAgent = sib.name.trim().split('-')[0].toLowerCase()
-      const next = hostDeviceName(sib.name, sibAgent, rawHost, taken.filter(n => n !== sib.name))
-      if (next && next !== sib.name) {
-        await env.DB.prepare('UPDATE devices SET name = ? WHERE id = ?').bind(next, sib.id).run()
-        const idx = taken.indexOf(sib.name)
-        if (idx !== -1) taken[idx] = next
-      }
+  const base = hostBaseName(dev.name, agent, rawHost)
+  if (!base) return
+  const { results } = await env.DB.prepare('SELECT id, name FROM devices WHERE user_email = ? ORDER BY (last_seen IS NULL), last_seen DESC')
+    .bind(dev.user_email).all<{ id: string; name: string }>()
+  const same = results.filter(r => r.id !== dev.id && machineOfName(r.name)?.toLowerCase() === base.toLowerCase())
+  const twin = same.find(r => r.name.trim().toLowerCase() === base.toLowerCase()) ?? same[0]
+  if (twin && await mergeDevices(env, dev.user_email, twin.id, dev.id)) {
+    if (AGENT_PREFIX_RE.test(twin.name.trim())) { // an older `claude-KOTUS`: the computer's name, spelt as the device already had it
+      const own = machineOfName(twin.name) ?? base
+      await env.DB.prepare('UPDATE devices SET name = ? WHERE id = ?').bind(own, twin.id).run()
+      twin.name = own
     }
-    return
-  }
-
-  const { results } = await env.DB.prepare('SELECT id, name FROM devices WHERE user_email = ?').bind(dev.user_email).all<{ id: string; name: string }>()
-  const ownAgent = /^(claude|codex|antigravity)-/i.exec(dev.name.trim())?.[1]?.toLowerCase() ?? agent
-  // The same machine set up again (a reinstalled OS, a new token from the dashboard): the device `<agent>-<host>` already exists, so this
-  // fresh placeholder joins it (its history stays, it takes over the new token) instead of becoming a `-2` duplicate.
-  const base = hostBaseName(dev.name, ownAgent, rawHost)
-  const twin = base ? results.find(r => r.id !== dev.id && r.name.trim().toLowerCase() === base.toLowerCase()) : undefined
-  if (twin && await mergeDevices(env, dev.user_email, twin.id, dev.id, { takeToken: true })) {
     dev.id = twin.id
     dev.name = twin.name
     return
   }
-  const taken = results.map(r => r.name)
-  const next = hostDeviceName(dev.name, ownAgent, rawHost, taken.filter(n => n !== dev.name))
-  if (next && next !== dev.name) {
-    await env.DB.prepare('UPDATE devices SET name = ? WHERE id = ?').bind(next, dev.id).run()
-    const idx = taken.indexOf(dev.name)
-    if (idx !== -1) taken[idx] = next
-    dev.name = next
-  }
-  for (const sib of results) {
-    if (sib.id === dev.id) continue
-    if (!new RegExp(`^(claude|codex|antigravity)-${inferredPlace}(-\\d+)?$`, 'i').test(sib.name.trim())) continue
-    const sibAgent = sib.name.trim().split('-')[0].toLowerCase()
-    const sibNext = hostDeviceName(sib.name, sibAgent, rawHost, taken.filter(n => n !== sib.name))
-    if (sibNext && sibNext !== sib.name) {
-      await env.DB.prepare('UPDATE devices SET name = ? WHERE id = ?').bind(sibNext, sib.id).run()
-      const idx = taken.indexOf(sib.name)
-      if (idx !== -1) taken[idx] = sibNext
-    }
-  }
+  const next = uniqueName(base, results.filter(r => r.id !== dev.id).map(r => r.name))
+  await env.DB.prepare('UPDATE devices SET name = ? WHERE id = ?').bind(next, dev.id).run()
+  dev.name = next
 }
 
 /**
- * Ensures `targetAgent` (`claude`, `codex`, or `antigravity`) on `rawHost` has its own dedicated device and token for `dev.user_email`.
- * - If the authenticated `dev` already belongs to `targetAgent` (e.g. `claude-brolafkodev` for `claude`), keeps its existing token.
- * - If `dev` belongs to another agent (e.g. `claude-KOTUS` while syncing `antigravity` or `codex`), finds the user's existing
- *   `${targetAgent}-${host}` or `${targetAgent}-${place}` device (or creates `${targetAgent}-${host}` if none exists) and returns a
- *   synced token for it so `modtoken update` can configure every agent on the PC automatically.
+ * `GET /v1/config?sync=1&agent=...&host=...` (`modtoken`): names the device after the computer (or joins it to the computer's device). There
+ * is one token per computer, so no other token is issued: every agent on the computer uses the one it already has.
  */
 export async function syncAgentDevice(
   env: Env,
   dev: { id: string; user_email: string; name: string },
   targetAgent: string | null | undefined,
   rawHost: string | null | undefined,
-  rawOs?: string | null,
-): Promise<{ device: string; token?: string; project?: string }> {
+  _rawOs?: string | null,
+): Promise<{ device: string; project?: string }> {
   await maybeAutoNameDevice(env, dev, targetAgent, rawHost)
-  if (!targetAgent || !(PROVIDERS as readonly string[]).includes(targetAgent)) {
-    return { device: dev.name }
-  }
-  if (dev.name.trim().toLowerCase().startsWith(`${targetAgent}-`)) {
-    return { device: dev.name }
-  }
-
-  const cleanHost = rawHost ? rawHost.trim().split('.')[0]?.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32) ?? '' : ''
-  const place: 'windows' | 'linux' =
-    rawOs === 'windows'
-      ? 'windows'
-      : rawOs === 'linux'
-        ? 'linux'
-        : cleanHost && /[A-Z]{2,}/.test(cleanHost)
-          ? 'windows'
-          : 'linux'
-
-  const { results } = await env.DB.prepare(
-    'SELECT id, name, project_mode FROM devices WHERE user_email = ? AND revoked = 0 ORDER BY (last_seen IS NOT NULL) ASC, last_seen DESC, created_at DESC',
-  ).bind(dev.user_email).all<{ id: string; name: string; project_mode: string }>()
-
-  const taken = results.map(r => r.name)
-  const exactPrefix = cleanHost ? `${targetAgent}-${cleanHost}`.toLowerCase() : ''
-  const placeRe = new RegExp(`^${targetAgent}-${place}(-\\d+)?$`, 'i')
-  const targetDev =
-    (exactPrefix ? results.find(r => r.id !== dev.id && r.name.trim().toLowerCase() === exactPrefix) : undefined) ??
-    results.find(r => r.id !== dev.id && placeRe.test(r.name.trim()))
-
-  if (targetDev) {
-    let finalName = targetDev.name
-    if (cleanHost && isAutoDeviceName(targetDev.name)) {
-      const renamed = hostDeviceName(targetDev.name, targetAgent, cleanHost, taken.filter(n => n !== targetDev.name))
-      if (renamed && renamed !== targetDev.name) {
-        await env.DB.prepare('UPDATE devices SET name = ? WHERE id = ?').bind(renamed, targetDev.id).run()
-        finalName = renamed
-      }
-    }
-    const issued = await newDeviceToken(env, dev.user_email, targetDev.id)
-    return {
-      device: issued?.name ?? finalName,
-      ...(issued?.token ? { token: issued.token } : {}),
-      project: targetDev.project_mode,
-    }
-  }
-
-  const callerRow = results.find(r => r.id === dev.id)
-  const mode = callerRow?.project_mode ?? 'name'
-  const newName =
-    (cleanHost && hostDeviceName(`${targetAgent}-${place}`, targetAgent, cleanHost, taken)) ||
-    autoDeviceName(targetAgent as (typeof PROVIDERS)[number], place, taken)
-  const token = await createDevice(env, dev.user_email, newName, mode)
-  return { device: newName, token, project: mode }
+  return { device: dev.name }
 }
 
 /**
  * Merges `sourceId` into `targetId` for `email`: transfers all turns, calls, seen fields, limits, mod sessions/turns, and events
  * to `targetId` (ignoring duplicates), recomputes `hourly_buckets` and `last_seen`/`otlp_since`, and deletes `sourceId`.
+ * The source's token (and any it had taken over) keeps working, as a token of the target (`device_tokens`), unless the source was revoked:
+ * the computer behind it needs no new setup. Before migration 0019 is applied the merge is made without that table.
  */
-export async function mergeDevices(
-  env: Env, email: string, targetId: string, sourceId: string, opts: { takeToken?: boolean } = {},
-): Promise<boolean> {
+export async function mergeDevices(env: Env, email: string, targetId: string, sourceId: string): Promise<boolean> {
   if (!targetId || !sourceId || targetId === sourceId) return false
-  const { results } = await env.DB.prepare('SELECT id, last_seen, otlp_since, token_hash FROM devices WHERE user_email = ? AND id IN (?, ?)')
-    .bind(email, targetId, sourceId).all<{ id: string; last_seen: string | null; otlp_since: string | null; token_hash?: string }>()
+  const { results } = await env.DB.prepare('SELECT id, last_seen, otlp_since, token_hash, revoked FROM devices WHERE user_email = ? AND id IN (?, ?)')
+    .bind(email, targetId, sourceId).all<{ id: string; last_seen: string | null; otlp_since: string | null; token_hash?: string; revoked?: number }>()
   const target = results.find(r => r.id === targetId)
   const source = results.find(r => r.id === sourceId)
   if (!target || !source) return false
@@ -214,7 +129,7 @@ export async function mergeDevices(
   const lastSeen = [target.last_seen, source.last_seen].filter((x): x is string => Boolean(x)).sort().pop() ?? null
   const otlpSince = [target.otlp_since, source.otlp_since].filter((x): x is string => Boolean(x)).sort()[0] ?? null
 
-  await env.DB.batch([
+  const core = [
     env.DB.prepare('UPDATE OR IGNORE token_events SET device_id = ? WHERE device_id = ?').bind(targetId, sourceId),
     env.DB.prepare('DELETE FROM token_events WHERE device_id = ?').bind(sourceId),
     env.DB.prepare('UPDATE OR IGNORE otlp_calls SET device_id = ? WHERE device_id = ?').bind(targetId, sourceId),
@@ -228,11 +143,18 @@ export async function mergeDevices(
     env.DB.prepare('DELETE FROM mod_sessions WHERE device_id = ?').bind(sourceId),
     env.DB.prepare('UPDATE devices SET last_seen = ?, otlp_since = ? WHERE id = ? AND user_email = ?').bind(lastSeen, otlpSince, targetId, email),
     env.DB.prepare('DELETE FROM devices WHERE id = ? AND user_email = ?').bind(sourceId, email),
-    // after the source row is gone (token_hash is UNIQUE), in the same transaction: the target now answers to the source's live token
-    ...(opts.takeToken && source.token_hash
-      ? [env.DB.prepare('UPDATE devices SET token_hash = ?, revoked = 0 WHERE id = ? AND user_email = ?').bind(source.token_hash, targetId, email)]
-      : []),
-  ])
+  ]
+  const aliases = source.revoked || !source.token_hash ? [] : [
+    env.DB.prepare('UPDATE device_tokens SET device_id = ? WHERE device_id = ? AND user_email = ?').bind(targetId, sourceId, email),
+    env.DB.prepare('INSERT OR REPLACE INTO device_tokens (token_hash, device_id, user_email, created_at) VALUES (?, ?, ?, ?)')
+      .bind(source.token_hash, targetId, email, new Date().toISOString()),
+  ]
+  try {
+    await env.DB.batch([...aliases, ...core]) // one transaction: all or nothing
+  } catch (e) {
+    if (!aliases.length) throw e
+    await env.DB.batch(core) // no `device_tokens` yet
+  }
 
   await env.DB.batch([
     env.DB.prepare('DELETE FROM hourly_buckets WHERE device_id IN (?, ?)').bind(targetId, sourceId),
@@ -264,48 +186,17 @@ const LEGACY_MERGES: readonly { target: string; fallbackTargets: readonly string
   { target: 'win-pk-h-codex', fallbackTargets: ['codex-windows'], sources: ['win-pk-h codex'] },
 ]
 
-const LEGACY_AUTO_RESET: Readonly<Record<string, { agent: (typeof PROVIDERS)[number]; place: (typeof PLACES)[number] }>> = {
-  'linux-le-h': { agent: 'claude', place: 'linux' },
-  'win-pk-h': { agent: 'claude', place: 'windows' },
-  'cloud-cc': { agent: 'claude', place: 'cloud' },
-  'win-pk-h-codex': { agent: 'codex', place: 'windows' },
-  'win-agy': { agent: 'antigravity', place: 'windows' },
-  'agy-lekh': { agent: 'antigravity', place: 'linux' },
-}
+type ConsolidateRow = { id: string; name: string; revoked?: unknown; created_at?: unknown; last_seen?: unknown }
 
 /**
- * Idempotent one-time consolidation of the legacy duplicate devices and reset of manual legacy names to auto-placeholders
- * (`<agent>-<place>`) so each sits in its right agent group and auto-updates to `<agent>-<hostname>` on next connection.
+ * One device per computer. Devices of one computer (`claude-KOTUS`, `codex-KOTUS`, `antigravity-KOTUS`, a numbered `claude-KOTUS-2`, a plain
+ * `KOTUS`) are merged into one named after the computer (`KOTUS`); their tokens all keep working (`device_tokens`). A device that is alone
+ * under an older `<agent>-<computer>` name is renamed to the computer's name. Placeholders, revoked devices and devices with a name of their
+ * own stay as they are. Idempotent; returns true when something changed.
  */
-export async function autoConsolidateDevices(
-  env: Env, email: string, rows: { id: string; name: string; revoked?: unknown; created_at?: unknown; last_seen?: unknown }[],
-  now = Date.now(),
-): Promise<boolean> {
+export async function autoConsolidateDevices(env: Env, email: string, rows: ConsolidateRow[]): Promise<boolean> {
   const byName = new Map(rows.map(r => [r.name, r]))
   let changed = false
-
-  // `<agent>-<host>-N` next to an existing `<agent>-<host>`: the same machine set up again (an older rule numbered it instead of joining it).
-  // Merged into the plain one. The LIVE token is the one that sent last: a numbered device that never sent anything must not take the token
-  // over from a plain one that works. A numbered device younger than a day that never sent is left alone (its token may be about to be installed).
-  const seenAt = (r: { last_seen?: unknown }): string => (typeof r.last_seen === 'string' ? r.last_seen : '')
-  const lowerNames = new Map(rows.map(r => [r.name.trim().toLowerCase(), r]))
-  const dups = rows
-    .filter(r => !r.revoked && /^(claude|codex|antigravity)-.+-\d+$/i.test(r.name.trim()))
-    .sort((a, b) => String(a.created_at ?? '').localeCompare(String(b.created_at ?? '')))
-  for (const dup of dups) {
-    const m = /^((?:claude|codex|antigravity)-(.+))-\d+$/i.exec(dup.name.trim())
-    if (!m || /^(windows|linux|cloud)$/i.test(m[2])) continue
-    const keep = lowerNames.get(m[1].toLowerCase())
-    if (!keep || keep.id === dup.id) continue
-    const created = Date.parse(String(dup.created_at ?? ''))
-    if (!seenAt(dup) && seenAt(keep) && Number.isFinite(created) && now - created < 86_400_000) continue
-    const takeToken = !seenAt(keep) || seenAt(dup) > seenAt(keep)
-    if (await mergeDevices(env, email, keep.id, dup.id, { takeToken })) {
-      byName.delete(dup.name)
-      lowerNames.delete(dup.name.trim().toLowerCase())
-      changed = true
-    }
-  }
 
   for (const m of LEGACY_MERGES) {
     const target = byName.get(m.target) ?? m.fallbackTargets.map(t => byName.get(t)).find(Boolean)
@@ -321,46 +212,47 @@ export async function autoConsolidateDevices(
     }
   }
 
-  const currentNames = [...byName.values()].map(r => r.name)
-  for (const [oldName, spec] of Object.entries(LEGACY_AUTO_RESET)) {
-    const dev = byName.get(oldName)
-    if (!dev) continue
-    const others = currentNames.filter(n => n !== oldName)
-    const nextName = autoDeviceName(spec.agent, spec.place, others)
-    await env.DB.prepare('UPDATE devices SET name = ? WHERE id = ? AND user_email = ?').bind(nextName, dev.id, email).run()
-    dev.name = nextName
-    const idx = currentNames.indexOf(oldName)
-    if (idx !== -1) currentNames[idx] = nextName
-    changed = true
+  // the computer of each live device: the name without its agent prefix; a trailing `-N` is a number only when the same name without it exists
+  const live = [...byName.values()].filter(r => !r.revoked && machineOfName(r.name))
+  const plain = new Map(live.map(r => [machineOfName(r.name)!.toLowerCase(), machineOfName(r.name)!]))
+  const keyOf = (r: ConsolidateRow): string => {
+    const own = machineOfName(r.name)!
+    const m = /^(.+)-\d+$/.exec(own)
+    return m && plain.has(m[1].toLowerCase()) ? m[1].toLowerCase() : own.toLowerCase()
   }
-
-  // Propagate any already-discovered Windows or Linux hostname (e.g. claude-KOTUS -> KOTUS) to remaining *-windows / *-linux placeholders
-  let winHost: string | null = null
-  let linHost: string | null = null
-  for (const r of byName.values()) {
-    const m = /^(?:claude|codex|antigravity)-([A-Za-z0-9_-]{2,32})$/.exec(r.name.trim())
-    if (!m) continue
-    const h = m[1]
-    if (/^(windows|linux|cloud)$/i.test(h)) continue
-    if (/[A-Z]{2,}/.test(h) && !winHost) winHost = h
-    else if (!/[A-Z]{2,}/.test(h) && !linHost) linHost = h
-  }
-  for (const r of byName.values()) {
-    const pm = /^(claude|codex|antigravity)-(windows|linux)(?:-\d+)?$/i.exec(r.name.trim())
-    if (!pm) continue
-    const ag = pm[1].toLowerCase(), pl = pm[2].toLowerCase()
-    const host = pl === 'windows' ? winHost : linHost
-    if (!host) continue
-    const nextName = hostDeviceName(r.name, ag, host, currentNames.filter(n => n !== r.name))
-    if (nextName && nextName !== r.name) {
-      await env.DB.prepare('UPDATE devices SET name = ? WHERE id = ? AND user_email = ?').bind(nextName, r.id, email).run()
-      const idx = currentNames.indexOf(r.name)
-      if (idx !== -1) currentNames[idx] = nextName
-      r.name = nextName
-      changed = true
+  const groups = new Map<string, ConsolidateRow[]>()
+  for (const r of live) groups.set(keyOf(r), [...(groups.get(keyOf(r)) ?? []), r])
+  const seen = (r: ConsolidateRow): string => (typeof r.last_seen === 'string' ? r.last_seen : '')
+  const rank = (r: ConsolidateRow): number => (AGENT_PREFIX_RE.test(r.name.trim()) ? (/-\d+$/.test(r.name.trim()) ? 2 : 1) : 0) // a plain name first, then the unnumbered
+  for (const [key, members] of groups) {
+    const keeper = [...members].sort((a, b) => rank(a) - rank(b) || seen(b).localeCompare(seen(a)))[0]
+    for (const r of members) {
+      if (r.id === keeper.id) continue
+      if (await mergeDevices(env, email, keeper.id, r.id)) changed = true
+    }
+    const display = plain.get(key) ?? key
+    if (AGENT_PREFIX_RE.test(keeper.name.trim()) && keeper.name.trim() !== display) {
+      const exact = members.find(m => m.name.trim().toLowerCase() === display.toLowerCase())
+      const name = exact && exact.id !== keeper.id ? keeper.name : display
+      if (name !== keeper.name) {
+        await env.DB.prepare('UPDATE devices SET name = ? WHERE id = ? AND user_email = ?').bind(name, keeper.id, email).run()
+        keeper.name = name
+        changed = true
+      }
     }
   }
   return changed
+}
+
+/** `autoConsolidateDevices` for everything `email` has: the way the dashboard and `modtoken` keep the list tidy. Never throws (a failure only leaves duplicates). */
+export async function consolidateUserDevices(env: Env, email: string): Promise<boolean> {
+  try {
+    const { results } = await env.DB.prepare('SELECT id, name, revoked, created_at, last_seen FROM devices WHERE user_email = ?').bind(email).all<ConsolidateRow>()
+    return await autoConsolidateDevices(env, email, results)
+  } catch (e) {
+    console.error('consolidate: ' + (e instanceof Error ? e.message : 'failed')) // never the data
+    return false
+  }
 }
 
 /** A new device for `email` with a fresh random token; the token is returned once and only its hash is stored. */
@@ -380,7 +272,10 @@ export async function newDeviceToken(env: Env, email: string, id: string): Promi
   const token = randomHex(32)
   const row = await env.DB.prepare('UPDATE devices SET token_hash = ? WHERE id = ? AND user_email = ? AND revoked = 0 RETURNING name')
     .bind(await sha256(token), id, email).first<{ name: string }>()
-  return row ? { token, name: row.name } : null
+  if (!row) return null
+  // a new token ends every older one of the device, the computer's other agents' tokens too: they get this one (`modtoken renew`)
+  await env.DB.prepare('DELETE FROM device_tokens WHERE device_id = ? AND user_email = ?').bind(id, email).run().catch(() => undefined)
+  return { token, name: row.name }
 }
 
 /**
@@ -400,6 +295,7 @@ export async function deleteDevice(env: Env, email: string, id: string): Promise
     env.DB.prepare('DELETE FROM devices WHERE id = ? AND user_email = ?').bind(id, email),
   ])
   await env.DB.prepare('DELETE FROM hourly_buckets WHERE device_id = ?').bind(id).run().catch(() => undefined)
+  await env.DB.prepare('DELETE FROM device_tokens WHERE device_id = ? AND user_email = ?').bind(id, email).run().catch(() => undefined)
   if (env.EVENTS) await env.EVENTS.prepare('DELETE FROM events WHERE user_email = ? AND device_id = ?').bind(email, id).run().catch(() => undefined)
   return true
 }

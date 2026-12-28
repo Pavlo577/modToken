@@ -17,12 +17,30 @@ const EVENT_CHUNK = 50
 const KEEP_EVENTS_DAYS = 90
 const CODEX_CALL_WINDOW = 3 * 60_000 // how far back a Codex call's request is looked for: calls take seconds; a longer one gets no duration
 
-/** The device behind the token in `x-device-token` or `Authorization: Bearer`, if it is not revoked. */
+/** The agents a token's optional prefix can name: `codex_<token>` is the device's token as sent by Codex. */
+const TOKEN_PREFIX_RE = /^(claude|codex|antigravity)_/i
+
+/** Splits a sent token into the device's secret and the agent its optional prefix names (the prefix is not part of the secret). */
+export function splitToken(sent: string): { secret: string; agent: 'claude' | 'codex' | 'antigravity' | null } {
+  const m = TOKEN_PREFIX_RE.exec(sent)
+  return m ? { secret: sent.slice(m[0].length), agent: m[1].toLowerCase() as 'claude' | 'codex' | 'antigravity' } : { secret: sent, agent: null }
+}
+
+/**
+ * The device behind the token in `x-device-token` or `Authorization: Bearer`, if it is not revoked. One token belongs to one device (a
+ * computer) and all its agents; it may carry a prefix naming the agent (`codex_...`), returned as `agent` when the sender needs to be told
+ * apart. A token of an older per-agent device that was merged into another still works (`device_tokens`).
+ */
 export async function authDevice(req: Request, env: Env) {
   const bearer = /^Bearer\s+(.+)$/i.exec(req.headers.get('authorization') ?? '')?.[1]
-  const token = req.headers.get('x-device-token') ?? bearer ?? ''
-  if (!token) return null
-  return env.DB.prepare('SELECT id, user_email, name FROM devices WHERE token_hash = ? AND revoked = 0').bind(await sha256(token)).first<{ id: string; user_email: string; name: string }>()
+  const sent = req.headers.get('x-device-token') ?? bearer ?? ''
+  if (!sent) return null
+  const { secret, agent } = splitToken(sent)
+  const hash = await sha256(secret)
+  const dev = await env.DB.prepare('SELECT id, user_email, name FROM devices WHERE token_hash = ? AND revoked = 0').bind(hash).first<{ id: string; user_email: string; name: string }>()
+    ?? await env.DB.prepare('SELECT d.id, d.user_email, d.name FROM device_tokens t JOIN devices d ON d.id = t.device_id WHERE t.token_hash = ? AND d.revoked = 0')
+      .bind(hash).first<{ id: string; user_email: string; name: string }>().catch(() => null)
+  return dev ? { ...dev, agent } : null
 }
 
 /** The request body as text, at most MAX_BODY_BYTES after unzipping (exporters may send `Content-Encoding: gzip`); null if it is larger. */

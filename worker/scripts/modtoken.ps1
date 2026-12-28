@@ -35,6 +35,7 @@ $agyDataDir = if ($env:ANTIGRAVITY_TRACKER_DIR) { $env:ANTIGRAVITY_TRACKER_DIR }
 $script:site = ''
 $script:token = ''
 $script:tokenSource = ''
+$script:pcOk = $false  # the PC token works: then every agent on this computer gets that one token (one token per computer)
 $script:forceToken = $false  # set by `modtoken renew`: every agent starts from the new PC token, not from the (possibly dead) one in its own config
 
 function Mask-Token([string]$t) {
@@ -235,7 +236,7 @@ function Get-AgentOwnCredentials([string]$agent) {
 }
 
 function Get-AgentCredentials([string]$agent) {
-  if ($script:forceToken) { return @($script:site, $script:token) }
+  if ($script:forceToken -or $script:pcOk) { return @($script:site, $script:token) }
   $own = Get-AgentOwnCredentials $agent
   if ($own[0] -and $own[1]) { return $own }
   return @($script:site, $script:token)
@@ -297,6 +298,7 @@ function Invoke-Install([string]$target = 'all', [string]$s = '', [string]$t = '
   if ($s -and $t) { Save-Credentials $s $t }
   elseif (-not (Prompt-CredentialsIfMissing)) { return }
   Ensure-CliInstalled
+  if ($script:token -and -not $script:pcOk -and (Get-TokenCode $script:site $script:token) -eq 200) { $script:pcOk = $true }
   if ($target -in @('claude', 'codex', 'antigravity')) {
     Invoke-AgentInstaller $target
     return
@@ -342,7 +344,7 @@ function Test-Tokens {
   Write-Host '  \u041f\u0435\u0440\u0435\u0432\u0456\u0440\u043a\u0430 \u0442\u043e\u043a\u0435\u043d\u0456\u0432:'
   if ($script:token) {
     $pcCode = Get-TokenCode $script:site $script:token
-    if ($pcCode -eq 200) { Write-Host "    [\u2713] \u0422\u043e\u043a\u0435\u043d \u041f\u041a \u0430\u043a\u0442\u0438\u0432\u043d\u0438\u0439 ($(Mask-Token $script:token))" }
+    if ($pcCode -eq 200) { $script:pcOk = $true; Write-Host "    [\u2713] \u0422\u043e\u043a\u0435\u043d \u041f\u041a \u0430\u043a\u0442\u0438\u0432\u043d\u0438\u0439 ($(Mask-Token $script:token))" }
     elseif ($pcCode -eq 401) { Write-Host '    [\u2717] \u0422\u043e\u043a\u0435\u043d \u041f\u041a \u043d\u0435\u0430\u043a\u0442\u0438\u0432\u043d\u0438\u0439 (HTTP 401): \u0432\u0456\u0434\u043a\u043b\u0438\u043a\u0430\u043d\u043e \u0430\u0431\u043e \u0437\u0430\u043c\u0456\u043d\u0435\u043d\u043e' }
     else { Write-Host "    [!] \u0421\u0435\u0440\u0432\u0435\u0440 $($script:site) \u043d\u0435\u0434\u043e\u0441\u0442\u0443\u043f\u043d\u0438\u0439 (HTTP $pcCode): \u043f\u0435\u0440\u0435\u0432\u0456\u0440\u0438\u0442\u0438 \u0442\u043e\u043a\u0435\u043d \u043d\u0435 \u0432\u0434\u0430\u043b\u043e\u0441\u044f" }
   }
@@ -356,7 +358,8 @@ function Test-Tokens {
     if (-not $own[1]) { continue }
     $label = Get-AgentLabel $a
     $c = if ($own[1] -eq $script:token) { $pcCode } else { Get-TokenCode $own[0] $own[1] }
-    if ($c -eq 200) { Write-Host "    [\u2713] ${label}: \u0442\u043e\u043a\u0435\u043d \u0430\u043a\u0442\u0438\u0432\u043d\u0438\u0439 ($(Mask-Token $own[1]))" }
+    if ($c -eq 200 -and $own[1] -ne $script:token -and $pcCode -eq 200) { Write-Host "    [\u21bb] ${label}: \u043e\u043a\u0440\u0435\u043c\u0438\u0439 \u0442\u043e\u043a\u0435\u043d ($(Mask-Token $own[1])) \u0431\u0443\u0434\u0435 \u0437\u0430\u043c\u0456\u043d\u0435\u043d\u043e \u0454\u0434\u0438\u043d\u0438\u043c \u0442\u043e\u043a\u0435\u043d\u043e\u043c \u041f\u041a" }
+    elseif ($c -eq 200) { Write-Host "    [\u2713] ${label}: \u0442\u043e\u043a\u0435\u043d \u0430\u043a\u0442\u0438\u0432\u043d\u0438\u0439 ($(Mask-Token $own[1]))" }
     elseif ($c -eq 401) {
       if ($pcCode -eq 200) { Write-Host "    [\u21bb] ${label}: \u0432\u043b\u0430\u0441\u043d\u0438\u0439 \u0442\u043e\u043a\u0435\u043d \u043d\u0435\u0430\u043a\u0442\u0438\u0432\u043d\u0438\u0439, \u0431\u0443\u0434\u0435 \u0437\u0430\u043c\u0456\u043d\u0435\u043d\u043e \u0442\u043e\u043a\u0435\u043d\u043e\u043c \u041f\u041a" }
       else { Write-Host "    [\u2717] ${label}: \u0442\u043e\u043a\u0435\u043d \u043d\u0435\u0430\u043a\u0442\u0438\u0432\u043d\u0438\u0439 (HTTP 401)"; $bad += $a }

@@ -129,14 +129,14 @@ function deviceAgents(d: DeviceRow, log: PluginEntry[]): Agent[] {
   return [pick.agent]
 }
 
-function deviceRow(d: DeviceRow, sectionAgent: Agent, log: PluginEntry[] = [], allDevices: DeviceRow[] = []): HTMLElement {
+/** One device = one computer and its one token: all the agents that sent from it are shown on the same row. */
+function deviceRow(d: DeviceRow, log: PluginEntry[] = [], allDevices: DeviceRow[] = []): HTMLElement {
   const added = d.created_at.slice(0, 10)
-  const seen = d.seen?.[sectionAgent] ?? d.last_seen
-  const pick = guessSetup(d.name, [sectionAgent], savedSetups()[d.name], { agent: sectionAgent, place: defaultPlace() })
-  const sectionService = SERVICE_OF[sectionAgent]
-  const sectionLog = log.filter(e => e.device_id === d.id && (!sectionService || e.service === sectionService))
-  const sectionSeen = d.revoked ? {} : (d.seen?.[sectionAgent] ? { [sectionAgent]: d.seen[sectionAgent] } : {})
-  const otherAgents = d.providers.filter(p => p !== sectionAgent)
+  const seen = d.last_seen
+  const agents = deviceAgents(d, log)
+  const pick = guessSetup(d.name, d.providers, savedSetups()[d.name], { agent: agents[0], place: defaultPlace() })
+  const ownLog = log.filter(e => e.device_id === d.id)
+  const ownSeen = d.revoked ? {} : (d.seen ?? {})
 
   const doRename = async () => {
     const raw = prompt('Нова назва пристрою (залиш порожнім, щоб скинути на автоназву з ПК):', d.name)
@@ -144,7 +144,7 @@ function deviceRow(d: DeviceRow, sectionAgent: Agent, log: PluginEntry[] = [], a
     const next = raw.trim()
     if (next === d.name) return
     try {
-      const body = next ? { name: next } : { auto_name: true, agent: sectionAgent, place: pick.place }
+      const body = next ? { name: next } : { auto_name: true, agent: agents[0], place: pick.place }
       const r = await api<{ name?: string }>('/devices/' + d.id, { method: 'PATCH', body: JSON.stringify(body) })
       if (r.name) renameSavedSetup(d.name, r.name)
       void loadDevices()
@@ -179,9 +179,9 @@ function deviceRow(d: DeviceRow, sectionAgent: Agent, log: PluginEntry[] = [], a
         el('button', { type: 'button', class: 'icon-btn ghost', 'data-tip': 'Перейменувати (порожнє = автоназва)', 'aria-label': 'Перейменувати ' + d.name, onclick: doRename }, icon(ICON_EDIT, 13)),
         el('span', { class: 'dev-place', title: 'Середовище пристрою' }, PLACE_LABEL[pick.place]),
         d.revoked ? el('span', { class: 'tag', style: 'margin-left:0' }, 'відкликано') : '',
-        ...otherAgents.sort().map(p => el('span', { class: 'ptag', style: `border-color:${providerColor(p)};color:${providerColor(p)}`, title: 'Цей токен також надсилав дані від іншого агента' }, '+ ' + providerLabel(p)))),
+        ...agents.map(a => el('span', { class: 'ptag', style: `border-color:${providerColor(a)};color:${providerColor(a)}`, title: 'Цей агент надсилав дані з цього пристрою' }, providerLabel(a)))),
       el('small', {}, 'Додано ' + added + (seen ? ' · активність ' + new Date(seen).toLocaleString('uk-UA', { dateStyle: 'medium', timeStyle: 'short' }) : ' · ще не надсилав дані')),
-      pluginBox(sectionLog, sectionSeen)),
+      pluginBox(ownLog, ownSeen)),
     el('div', { class: 'dev-actions' },
       ...(d.revoked ? [] : [
         projectSelect(d),
@@ -190,7 +190,7 @@ function deviceRow(d: DeviceRow, sectionAgent: Agent, log: PluginEntry[] = [], a
           if (!confirm(`Новий токен для «${d.name}»? Пристрій і його дані лишаються, але старий токен перестане діяти: на цьому пристрої треба буде ще раз виконати команду встановлення.`)) return
           try {
             const { token } = await api<{ token: string }>('/devices/' + d.id + '/token', { method: 'POST' })
-            showSetup(token, d.name, [sectionAgent])
+            showSetup(token, d.name, agents)
           } catch (err) { alert('Не вдалося видати токен: ' + (err as Error).message) }
         } }, icon(ICON_KEY)),
         el('button', { type: 'button', class: 'icon-btn danger', 'data-tip': 'Відкликати токен (зупинити прийом даних)', 'aria-label': 'Відкликати ' + d.name, onclick: async () => {
@@ -214,18 +214,13 @@ const countWord = (n: number): string => (n === 0 ? 'немає пристрої
 
 interface Machine { key: string; label: string; place: Place; devices: DeviceRow[] }
 
-/** The agent a device is for: the prefix of its name (`claude-KOTUS`), else the first agent it reported data for. */
-function primaryAgent(d: DeviceRow, log: PluginEntry[]): Agent {
-  const m = /^(claude|codex|antigravity)-/i.exec(d.name.trim())
-  return m ? (m[1].toLowerCase() as Agent) : deviceAgents(d, log)[0]
-}
+const AGENT_PREFIX = /^(?:claude|codex|antigravity)-/i
 
-/** The machine a device runs on: the part of `<agent>-<host>` after the agent; a placeholder (`claude-windows`) has no host yet, so
- *  those are gathered per place; a device with its own name is a machine of its own. */
+/** The computer a device is on: its name without an older agent prefix (`claude-KOTUS` and `KOTUS` are one computer); a placeholder name
+ *  (`windows`, `linux`, `cloud`) has no computer yet, so those are gathered per place. */
 function machineOf(d: DeviceRow, agent: Agent): { key: string; label: string; place: Place } {
-  const pick = guessSetup(d.name, [agent], savedSetups()[d.name], { agent, place: defaultPlace() })
-  const rest = /^(?:claude|codex|antigravity)-(.+)$/i.exec(d.name.trim())?.[1]
-  if (!rest) return { key: 'name:' + d.name.trim().toLowerCase(), label: d.name.trim(), place: pick.place }
+  const pick = guessSetup(d.name, d.providers, savedSetups()[d.name], { agent, place: defaultPlace() })
+  const rest = d.name.trim().replace(AGENT_PREFIX, '')
   const ph = /^(windows|linux|cloud)(?:-\d+)?$/i.exec(rest)
   if (ph) return { key: 'place:' + ph[1].toLowerCase(), label: `Ім'я ПК ще невідоме · ${PLACE_LABEL[ph[1].toLowerCase() as Place]}`, place: ph[1].toLowerCase() as Place }
   return { key: 'host:' + rest.toLowerCase(), label: rest, place: pick.place }
@@ -235,18 +230,15 @@ export async function loadDevices(): Promise<DeviceRow[]> {
   const [list, log] = await Promise.all([api<DeviceRow[]>('/devices'), api<PluginEntry[]>('/plugin-log').catch(() => [] as PluginEntry[])])
   const machines = new Map<string, Machine>()
   for (const d of list) {
-    const agent = primaryAgent(d, log)
-    const m = machineOf(d, agent)
+    const m = machineOf(d, deviceAgents(d, log)[0])
     const cur = machines.get(m.key) ?? { ...m, devices: [] }
     cur.devices.push(d)
     machines.set(m.key, cur)
   }
-  const order = (d: DeviceRow): number => AGENTS.indexOf(primaryAgent(d, log))
   const groups = [...machines.values()].map(m => {
-    const devs = [...m.devices].sort((x, y) => order(x) - order(y))
-    const activeDevs = devs.filter(d => !d.revoked)
-    const revokedDevs = devs.filter(d => d.revoked)
-    const present = new Set(activeDevs.map(d => primaryAgent(d, log)))
+    const activeDevs = m.devices.filter(d => !d.revoked)
+    const revokedDevs = m.devices.filter(d => d.revoked)
+    const present = new Set(activeDevs.flatMap(d => deviceAgents(d, log)))
     const missing = AGENTS.find(a => !present.has(a)) ?? 'claude'
     return el('div', { class: 'dev-group' },
       el('div', { class: 'dev-group-head' },
@@ -257,12 +249,12 @@ export async function loadDevices(): Promise<DeviceRow[]> {
           el('span', { class: 'dev-group-count' }, `· ${countWord(activeDevs.length)}${revokedDevs.length ? ` (+${revokedDevs.length} відкл.)` : ''}`)),
         el('button', { type: 'button', class: 'dev-group-add', 'data-tip': `Додати агента на цей ПК (${providerLabel(missing)})`, onclick: () => pickAgentForAdd(missing) }, icon(ICON_PLUS, 14), 'Додати')),
       ...(activeDevs.length
-        ? activeDevs.map(d => deviceRow(d, primaryAgent(d, log), log, list))
+        ? activeDevs.map(d => deviceRow(d, log, list))
         : [el('div', { class: 'dev-group-empty' }, 'Немає активних токенів.')]),
       ...(revokedDevs.length
         ? [el('details', { class: 'revoked-fold' },
             el('summary', {}, `Відкликані токени (${revokedDevs.length})`),
-            ...revokedDevs.map(d => deviceRow(d, primaryAgent(d, log), log, list)))]
+            ...revokedDevs.map(d => deviceRow(d, log, list)))]
         : []))
   })
   $('dev-list').replaceChildren(...(groups.length ? groups : [el('div', { class: 'dev-group-empty' }, 'Пристроїв ще немає.')]))
@@ -370,7 +362,7 @@ export function initDevices(): void {
     const pick = guessSetup(name, providers, savedSetups()[name], { agent: agent.get(), place: place.get() })
     agent.set(pick.agent); place.set(pick.place)
     render()
-    $('setup-for').textContent = `Налаштування для «${name}»: виконай кроки нижче (якщо назву не вводили, інсталятор автоматично підставить ім'я комп'ютера).`
+    $('setup-for').textContent = `Налаштування для «${name}»: виконай кроки нижче (якщо назву не вводили, інсталятор підставить ім'я комп'ютера). Токен один на комп'ютер: для всіх агентів на ньому зручніше виконати modtoken renew з цим токеном.`
     $('setup-manual').classList.add('hide')
     $('setup-manual-btn').textContent = 'Встановити вручну'
     $('setup-box').classList.remove('hide')
