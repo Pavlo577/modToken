@@ -129,6 +129,11 @@ export async function mergeDevices(env: Env, email: string, targetId: string, so
   const lastSeen = [target.last_seen, source.last_seen].filter((x): x is string => Boolean(x)).sort().pop() ?? null
   const otlpSince = [target.otlp_since, source.otlp_since].filter((x): x is string => Boolean(x)).sort()[0] ?? null
 
+  // what a merge costs in D1 writes (every moved row is written again in each of its indexes): the hours it touches, and how many rows move
+  const span = await env.DB.prepare('SELECT MIN(substr(ts, 1, 13)) AS lo, MAX(substr(ts, 1, 13)) AS hi, COUNT(*) AS n FROM token_events WHERE device_id = ?')
+    .bind(sourceId).first<{ lo: string | null; hi: string | null; n: number }>().catch(() => null)
+  console.log(`merge: moving ${span?.n ?? '?'} turns`) // numbers only
+
   const core = [
     env.DB.prepare('UPDATE OR IGNORE token_events SET device_id = ? WHERE device_id = ?').bind(targetId, sourceId),
     env.DB.prepare('DELETE FROM token_events WHERE device_id = ?').bind(sourceId),
@@ -156,20 +161,25 @@ export async function mergeDevices(env: Env, email: string, targetId: string, so
     await env.DB.batch(core) // no `device_tokens` yet
   }
 
+  // only the hours the source had turns in are counted again (not the target's whole history); the source's own buckets just go
+  const lo = span?.lo ?? '', hi = span?.hi ?? ''
   await env.DB.batch([
-    env.DB.prepare('DELETE FROM hourly_buckets WHERE device_id IN (?, ?)').bind(targetId, sourceId),
-    env.DB.prepare(
-      `INSERT OR REPLACE INTO hourly_buckets
-         (user_email, device_id, h, model, provider, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, duration_ms, turns, bg_output, cost_micros, sub)
-       SELECT user_email, device_id, substr(ts, 1, 13), model, provider,
-              SUM(input_tokens), SUM(output_tokens), SUM(cache_read_tokens), SUM(cache_creation_tokens), SUM(duration_ms),
-              SUM(CASE WHEN kind = 'main' THEN 1 ELSE 0 END),
-              SUM(CASE WHEN kind = 'bg' THEN output_tokens ELSE 0 END),
-              CASE WHEN MIN(cost_micros) > 0 THEN SUM(cost_micros) ELSE 0 END,
-              SUM(is_subagent)
-       FROM token_events WHERE device_id = ?
-       GROUP BY user_email, device_id, substr(ts, 1, 13), model, provider`,
-    ).bind(targetId),
+    env.DB.prepare('DELETE FROM hourly_buckets WHERE device_id = ?').bind(sourceId),
+    ...(span?.n ? [
+      env.DB.prepare('DELETE FROM hourly_buckets WHERE device_id = ? AND h >= ? AND h <= ?').bind(targetId, lo, hi),
+      env.DB.prepare(
+        `INSERT OR REPLACE INTO hourly_buckets
+           (user_email, device_id, h, model, provider, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, duration_ms, turns, bg_output, cost_micros, sub)
+         SELECT user_email, device_id, substr(ts, 1, 13), model, provider,
+                SUM(input_tokens), SUM(output_tokens), SUM(cache_read_tokens), SUM(cache_creation_tokens), SUM(duration_ms),
+                SUM(CASE WHEN kind = 'main' THEN 1 ELSE 0 END),
+                SUM(CASE WHEN kind = 'bg' THEN output_tokens ELSE 0 END),
+                CASE WHEN MIN(cost_micros) > 0 THEN SUM(cost_micros) ELSE 0 END,
+                SUM(is_subagent)
+         FROM token_events WHERE device_id = ? AND substr(ts, 1, 13) >= ? AND substr(ts, 1, 13) <= ?
+         GROUP BY user_email, device_id, substr(ts, 1, 13), model, provider`,
+      ).bind(targetId, lo, hi),
+    ] : []),
   ]).catch(() => undefined)
 
   if (env.EVENTS) {
@@ -194,9 +204,12 @@ type ConsolidateRow = { id: string; name: string; revoked?: unknown; created_at?
  * under an older `<agent>-<computer>` name is renamed to the computer's name. Placeholders, revoked devices and devices with a name of their
  * own stay as they are. Idempotent; returns true when something changed.
  */
-export async function autoConsolidateDevices(env: Env, email: string, rows: ConsolidateRow[]): Promise<boolean> {
+export async function autoConsolidateDevices(env: Env, email: string, rows: ConsolidateRow[], maxMerges = 1): Promise<boolean> {
   const byName = new Map(rows.map(r => [r.name, r]))
   let changed = false
+  // a merge rewrites a device's whole history (D1 counts every index write), so at most `maxMerges` (one) per call; the next call goes on (idempotent)
+  let merges = 0
+  const mergeOnce = async (target: string, source: string): Promise<boolean> => (merges >= maxMerges ? false : (await mergeDevices(env, email, target, source)) && ++merges > 0)
 
   for (const m of LEGACY_MERGES) {
     const target = byName.get(m.target) ?? m.fallbackTargets.map(t => byName.get(t)).find(Boolean)
@@ -204,7 +217,7 @@ export async function autoConsolidateDevices(env: Env, email: string, rows: Cons
     for (const sName of m.sources) {
       const src = byName.get(sName)
       if (src && src.id !== target.id) {
-        if (await mergeDevices(env, email, target.id, src.id)) {
+        if (await mergeOnce(target.id, src.id)) {
           byName.delete(sName)
           changed = true
         }
@@ -228,7 +241,7 @@ export async function autoConsolidateDevices(env: Env, email: string, rows: Cons
     const keeper = [...members].sort((a, b) => rank(a) - rank(b) || seen(b).localeCompare(seen(a)))[0]
     for (const r of members) {
       if (r.id === keeper.id) continue
-      if (await mergeDevices(env, email, keeper.id, r.id)) changed = true
+      if (await mergeOnce(keeper.id, r.id)) changed = true
     }
     const display = plain.get(key) ?? key
     if (AGENT_PREFIX_RE.test(keeper.name.trim()) && keeper.name.trim() !== display) {

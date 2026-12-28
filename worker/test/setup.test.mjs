@@ -310,6 +310,7 @@ function fakeDevicesDb(devices, failOn = '') {
       if (sql.startsWith('SELECT id, name FROM devices WHERE user_email = ?')) return { results: devices.map(({ id, name }) => ({ id, name })) }
       return { results: [] }
     },
+    async first() { return null },
     async run() { log.push(this); return { meta: { changes: 1 } } },
   })
   return { log, env: { DB: { prepare: stmt, async batch(stmts) { if (failOn && stmts.some(x => x.sql.includes(failOn))) throw new Error('no such table'); log.push(...stmts); return [] } } } }
@@ -370,7 +371,7 @@ test('devices: the devices of one computer become one named after it, every old 
     { id: 'v1', name: 'claude-vm', last_seen: '2026-12-01T00:00:00Z' }, { id: 'p1', name: 'windows' },
     { id: 'r1', name: 'codex-PC', revoked: 1 }, { id: 'r2', name: 'claude-PC' }, { id: 'c1', name: 'my laptop' },
   ]
-  assert.equal(await autoConsolidateDevices(env, 'u@example.com', rows), true)
+  assert.equal(await autoConsolidateDevices(env, 'u@example.com', rows, Infinity), true)
   assert.deepEqual(deletedDevices(log), ['k1', 'k3', 'k4'])
   assert.deepEqual(mergedInto(log, 'k2').sort(), ['t1', 't3', 't4'])
   const renames = log.filter(s => s.sql.startsWith('UPDATE devices SET name = ?')).map(s => [s.args[1], s.args[0]]).sort()
@@ -390,4 +391,12 @@ test('tokens: an optional agent prefix is not part of the secret; a merged devic
   const dev = await authDevice(new Request('https://x.test/v1/limits', { headers: { 'x-device-token': 'codex_old-secret' } }), env)
   assert.deepEqual(dev, { id: 'd1', user_email: 'u@example.com', name: 'KOTUS', agent: 'codex' })
   assert.deepEqual(seen, ['device', 'alias'])
+})
+
+test('devices: one consolidation call makes at most one merge (a merge rewrites a whole history in D1)', async () => {
+  const devices = [{ id: 'a', name: 'claude-PC', token_hash: 't1' }, { id: 'b', name: 'codex-PC', token_hash: 't2' }, { id: 'c', name: 'antigravity-PC', token_hash: 't3' }]
+  const { env, log } = fakeDevicesDb(devices)
+  const rows = devices.map(d => ({ id: d.id, name: d.name, last_seen: '2026-12-28T00:00:00Z' }))
+  assert.equal(await autoConsolidateDevices(env, 'u@example.com', rows), true)
+  assert.equal(deletedDevices(log).length, 1)
 })
