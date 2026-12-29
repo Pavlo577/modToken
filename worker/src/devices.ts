@@ -1,6 +1,7 @@
 // Devices: one device = one computer = one token that all its agents (Claude Code, Codex, Antigravity) send in the `x-device-token` header.
 // The agent of a record comes from the record itself (`provider`), never from the token.
 import type { Env } from './env.ts'
+import { eventDeviceStatements, eventDevices, forgetEventDevices } from './event-devices.ts'
 import { randomHex, sha256 } from './util.ts'
 
 export const PROVIDERS = ['claude', 'codex', 'antigravity'] as const
@@ -113,8 +114,8 @@ export async function syncAgentDevice(
 }
 
 /**
- * Merges `sourceId` into `targetId` for `email`: transfers all turns, calls, seen fields, limits, mod sessions/turns, and events
- * to `targetId` (ignoring duplicates), recomputes `hourly_buckets` and `last_seen`/`otlp_since`, and deletes `sourceId`.
+ * Merges `sourceId` into `targetId` for `email`: transfers all turns, calls, seen fields, limits and mod sessions/turns to `targetId`
+ * (ignoring duplicates; the events stay as they are, see event-devices.ts), recomputes `hourly_buckets` and `last_seen`/`otlp_since`, and deletes `sourceId`.
  * The source's token (and any it had taken over) keeps working, as a token of the target (`device_tokens`), unless the source was revoked:
  * the computer behind it needs no new setup. Before migration 0019 is applied the merge is made without that table.
  */
@@ -146,6 +147,7 @@ export async function mergeDevices(env: Env, email: string, targetId: string, so
     env.DB.prepare('DELETE FROM mod_turns WHERE device_id = ?').bind(sourceId),
     env.DB.prepare('UPDATE OR IGNORE mod_sessions SET device_id = ? WHERE device_id = ?').bind(targetId, sourceId),
     env.DB.prepare('DELETE FROM mod_sessions WHERE device_id = ?').bind(sourceId),
+    ...eventDeviceStatements(env, targetId, sourceId),
     env.DB.prepare('UPDATE devices SET last_seen = ?, otlp_since = ? WHERE id = ? AND user_email = ?').bind(lastSeen, otlpSince, targetId, email),
     env.DB.prepare('DELETE FROM devices WHERE id = ? AND user_email = ?').bind(sourceId, email),
   ]
@@ -181,13 +183,6 @@ export async function mergeDevices(env: Env, email: string, targetId: string, so
       ).bind(targetId, lo, hi),
     ] : []),
   ]).catch(() => undefined)
-
-  if (env.EVENTS) {
-    await env.EVENTS.batch([
-      env.EVENTS.prepare('UPDATE OR IGNORE events SET device_id = ? WHERE user_email = ? AND device_id = ?').bind(targetId, email, sourceId),
-      env.EVENTS.prepare('DELETE FROM events WHERE user_email = ? AND device_id = ?').bind(email, sourceId),
-    ]).catch(() => undefined)
-  }
   return true
 }
 
@@ -309,6 +304,14 @@ export async function deleteDevice(env: Env, email: string, id: string): Promise
   ])
   await env.DB.prepare('DELETE FROM hourly_buckets WHERE device_id = ?').bind(id).run().catch(() => undefined)
   await env.DB.prepare('DELETE FROM device_tokens WHERE device_id = ? AND user_email = ?').bind(id, email).run().catch(() => undefined)
-  if (env.EVENTS) await env.EVENTS.prepare('DELETE FROM events WHERE user_email = ? AND device_id = ?').bind(email, id).run().catch(() => undefined)
+  if (env.EVENTS) {
+    try {
+      const ids = [id, ...[...await eventDevices(env)].filter(([, now]) => now === id).map(([old]) => old)] // its own events and those of the devices merged into it
+      for (const x of ids) await env.EVENTS.prepare('DELETE FROM events WHERE user_email = ? AND device_id = ?').bind(email, x).run()
+      await forgetEventDevices(env, id)
+    } catch (e) {
+      console.error('delete events: ' + (e instanceof Error ? e.message : 'failed')) // never the data
+    }
+  }
   return true
 }

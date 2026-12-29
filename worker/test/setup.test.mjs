@@ -6,7 +6,7 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { antigravityInstallPs, antigravityInstallSh, cloudEnv, cloudScript, codexInstallPs, codexInstallSh, codexToml, guessSetup, setupPlan, pcInstallPs, pcInstallSh, settingsJson, setupEnv, shellEnv } from '../web/lib/setup.ts'
-import { autoConsolidateDevices, autoDeviceName, hostDeviceName, isAutoDeviceName, machineOfName, maybeAutoNameDevice, mergeDevices } from '../src/devices.ts'
+import { autoConsolidateDevices, autoDeviceName, deleteDevice, hostDeviceName, isAutoDeviceName, machineOfName, maybeAutoNameDevice, mergeDevices } from '../src/devices.ts'
 import { authDevice, splitToken } from '../src/otlp-ingest.ts'
 
 test('setup: the logs endpoint, the JSON protocol and the token header', () => {
@@ -399,4 +399,25 @@ test('devices: one consolidation call makes at most one merge (a merge rewrites 
   const rows = devices.map(d => ({ id: d.id, name: d.name, last_seen: '2026-12-28T00:00:00Z' }))
   assert.equal(await autoConsolidateDevices(env, 'u@example.com', rows), true)
   assert.equal(deletedDevices(log).length, 1)
+})
+
+test('devices: a merge never touches the events database, one app_meta row says whose the events are now', async () => {
+  const { env, log } = fakeDevicesDb([{ id: 'old', name: 'KOTUS', token_hash: 'a' }, { id: 'src', name: 'codex-KOTUS', token_hash: 'b' }])
+  env.EVENTS = { prepare() { throw new Error('a merge must not use the events database') } }
+  assert.equal(await mergeDevices(env, 'u@example.com', 'old', 'src'), true)
+  const meta = log.filter(s => s.sql.includes('app_meta'))
+  assert.deepEqual(meta.map(s => s.args.slice(0, 2)), [['old', 'src'], ['events_device:src', 'old']]) // earlier merges into src follow, then src itself
+})
+
+test('devices: deleting a device deletes the events of the devices merged into it, not those of others', async () => {
+  const gone = []
+  const stmt = sql => ({
+    args: [], bind(...a) { this.args = a; return this },
+    async first() { return { id: 'd1' } },
+    async all() { return { results: sql.includes('app_meta') ? [{ key: 'events_device:m1', value: 'd1' }, { key: 'events_device:m2', value: 'd2' }] : [] } },
+    async run() { if (sql.startsWith('DELETE FROM events ')) gone.push(this.args[1]); return { meta: { changes: 1 } } },
+  })
+  const db = { prepare: stmt, async batch() { return [] } }
+  assert.equal(await deleteDevice({ DB: db, EVENTS: db }, 'u@example.com', 'd1'), true)
+  assert.deepEqual(gone, ['d1', 'm1'])
 })

@@ -5,6 +5,7 @@
 import type { Env } from './env.ts'
 import { maybeAutoNameDevice } from './devices.ts'
 import { recordDropped } from './dropped.ts'
+import { eventDevices } from './event-devices.ts'
 import { authDevice } from './otlp-ingest.ts'
 import { json, text } from './util.ts'
 
@@ -66,8 +67,10 @@ export async function pluginLogRead(env: Env, email: string): Promise<Response> 
   if (!env.EVENTS) return json([])
   const since = new Date(Date.now() - 30 * 86_400_000).toISOString()
   const names = PLUGIN_KINDS.map(k => 'plugin.' + k)
+  // the index is named: with ORDER BY ts SQLite would pick (user_email, ts) and read every event of the 30 days
   const { results } = await env.EVENTS.prepare(
-    `SELECT device_id, ts, name, service, attrs FROM events WHERE user_email = ? AND name IN (${names.map(() => '?').join(', ')}) AND ts >= ? ORDER BY ts DESC LIMIT 300`,
+    `SELECT device_id, ts, name, service, attrs FROM events INDEXED BY events_user_name_ts_idx WHERE user_email = ? AND name IN (${names.map(() => '?').join(', ')}) AND ts >= ? ORDER BY ts DESC LIMIT 300`,
   ).bind(email, ...names, since).all<{ device_id: string; ts: string; name: string; service: string; attrs: string }>()
-  return json(results.map(r => ({ device_id: r.device_id, ts: r.ts, kind: r.name.slice('plugin.'.length), service: r.service, ...(JSON.parse(r.attrs) as object) })))
+  const now = results.length ? await eventDevices(env) : new Map<string, string>()
+  return json(results.map(r => ({ device_id: now.get(r.device_id) ?? r.device_id, ts: r.ts, kind: r.name.slice('plugin.'.length), service: r.service, ...(JSON.parse(r.attrs) as object) })))
 }

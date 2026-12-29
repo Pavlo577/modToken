@@ -3,7 +3,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { droppedNames } from '../src/dropped.ts'
-import { parsePluginLog } from '../src/pluginlog.ts'
+import { parsePluginLog, pluginLogRead } from '../src/pluginlog.ts'
 
 test('plugin log: known kinds with counts, an error type and a stage; nothing else survives', () => {
   const log = parsePluginLog({
@@ -35,4 +35,11 @@ test('plugin log: a body without events is refused; an unknown provider is the C
 test('plugin log: the Claude mod reports the version its plugin.json says', () => {
   const version = JSON.parse(readFileSync(new URL('../mods/token-tracker/.claude-plugin/plugin.json', import.meta.url), 'utf8')).version
   assert.ok(readFileSync(new URL('../mods/token-tracker/hooks/register.ts', import.meta.url), 'utf8').includes(`const MOD_VERSION = '${version}'`), version)
+})
+
+test('plugin log: a report sent before a merge shows under the device it was merged into', async () => {
+  const row = id => ({ device_id: id, ts: '2026-12-28T00:00:00.000Z', name: 'plugin.limits', service: 'claude-mod', attrs: '{"n":2}' })
+  const db = results => ({ prepare: () => ({ bind() { return this }, all: async () => ({ results }) }) })
+  const res = await pluginLogRead({ EVENTS: db([row('old'), row('other')]), DB: db([{ key: 'events_device:old', value: 'now' }]) }, 'u@example.com')
+  assert.deepEqual((await res.json()).map(r => r.device_id), ['now', 'other'])
 })

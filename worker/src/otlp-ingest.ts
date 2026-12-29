@@ -118,10 +118,10 @@ async function storeEvents(env: Env, dev: { id: string; user_email: string }, ev
  * first, so they count too): whether the session is one Codex started by itself (its rows become background) and how long each call took.
  * Both reads are bounded, whatever the size of the session (rows read are the daily D1 limit): the session's start is one of its first
  * five events, and a call's request is looked for in the user's events of the last CODEX_CALL_WINDOW before it (the (user_email, ts)
- * index). Reading all of a session's events for every call cost thousands of rows per call. Without the events database the calls keep
+ * index). By user, not by device: a merged device's events keep their old device id. Reading all of a session's events for every call cost thousands of rows per call. Without the events database the calls keep
  * their kind and a zero duration.
  */
-async function codexContext(env: Env, email: string, deviceId: string, calls: ModelCall[]): Promise<void> {
+async function codexContext(env: Env, email: string, calls: ModelCall[]): Promise<void> {
   if (!env.EVENTS) return
   const own = new Map<string, boolean>()
   for (const c of calls) {
@@ -129,8 +129,8 @@ async function codexContext(env: Env, email: string, deviceId: string, calls: Mo
     try {
       if (!own.has(c.session_id)) {
         const row = await env.EVENTS.prepare(
-          `SELECT attrs FROM (SELECT name, attrs FROM events WHERE session_id = ? AND device_id = ? ORDER BY id LIMIT 5) WHERE name = 'codex.conversation_starts'`,
-        ).bind(c.session_id, deviceId).first<{ attrs: string }>()
+          `SELECT attrs FROM (SELECT name, attrs FROM events WHERE session_id = ? AND user_email = ? ORDER BY id LIMIT 5) WHERE name = 'codex.conversation_starts'`,
+        ).bind(c.session_id, email).first<{ attrs: string }>()
         own.set(c.session_id, codexOwnSession(row ? (JSON.parse(row.attrs) as Record<string, unknown>) : null))
       }
       if (own.get(c.session_id)) c.kind = 'bg'
@@ -139,8 +139,8 @@ async function codexContext(env: Env, email: string, deviceId: string, calls: Mo
         `SELECT MAX(CASE WHEN name = 'codex.websocket_request' THEN ts END) AS request,
                 MAX(CASE WHEN name = 'codex.sse_event' AND ts < ?3 AND json_extract(attrs, '$."event.kind"') = 'response.completed' THEN ts END) AS previous
          FROM events INDEXED BY events_user_ts_idx
-         WHERE user_email = ?4 AND ts > ?5 AND ts <= ?3 AND session_id = ?1 AND device_id = ?2 AND name IN ('codex.websocket_request', 'codex.sse_event')`,
-      ).bind(c.session_id, deviceId, c.ts, email, new Date(Date.parse(c.ts) - CODEX_CALL_WINDOW).toISOString()).first<{ request: string | null; previous: string | null }>()
+         WHERE user_email = ?2 AND ts > ?4 AND ts <= ?3 AND session_id = ?1 AND name IN ('codex.websocket_request', 'codex.sse_event')`,
+      ).bind(c.session_id, email, c.ts, new Date(Date.parse(c.ts) - CODEX_CALL_WINDOW).toISOString()).first<{ request: string | null; previous: string | null }>()
       c.duration_ms = codexCallMs(c.ts, r?.request ?? null, r?.previous ?? null)
     } catch (e) {
       console.error('codex context: ' + (e instanceof Error ? e.message : 'failed')) // never the data
@@ -163,7 +163,7 @@ export async function otlpLogs(req: Request, env: Env): Promise<Response> {
   await maybeAutoNameDevice(env, dev, parsed.calls[0]?.provider ?? null, req.headers.get('x-device-host'))
   const now = new Date().toISOString()
   await storeEvents(env, dev, parsed.events) // first: the Codex context below reads this request's events too
-  await codexContext(env, dev.user_email, dev.id, parsed.calls)
+  await codexContext(env, dev.user_email, parsed.calls)
   const live: LiveCall[] = []
   const touched: BucketTarget[] = []
   for (let i = 0; i < parsed.calls.length; i += CHUNK) {
