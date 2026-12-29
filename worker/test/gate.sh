@@ -10,6 +10,7 @@ check "forged email header ignored" "$(c $B/api/admin/me -H 'cf-access-authentic
 check "forged JWT rejected" "$(c $B/api/admin/me -H 'cf-access-jwt-assertion: a.b.c')" 401
 check "no device can be added without Access" "$(c -XPOST $B/api/admin/devices -d '{"name":"x"}')" 401
 check "OTLP logs need a device token" "$(c -XPOST $B/v1/logs -H 'content-type: application/json' -d '{}')" 401
+check "the health check needs a device token" "$(c $B/v1/health)" 401
 TEAM=$(grep -m1 -o '"TEAM_DOMAIN": *"[^"]*"' "$(dirname "$0")/../wrangler.jsonc" | sed -E 's/.*"(https[^"]*)"/\1/')
 LO=$(curl -s -o /dev/null -D - $B/auth/logout | tr -d '\r')
 check "sign-out: a redirect to the Access team's logout" "$(printf '%s\n' "$LO" | awk 'NR==1 {print $2} tolower($1)=="location:" {print $2}' | tr '\n' ' ')" "302 $TEAM/cdn-cgi/access/logout "

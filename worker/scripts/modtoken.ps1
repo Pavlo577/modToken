@@ -5,7 +5,7 @@
 #
 # One-liner launch / install from PowerShell:
 #   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Pavlo577/modToken/main/worker/scripts/modtoken.ps1)))
-# After first run, type `modtoken`, `modtoken update`, `modtoken doctor`, or `modtoken status` in PowerShell or cmd.
+# After first run, type `modtoken`, `modtoken update`, `modtoken check`, `modtoken doctor`, or `modtoken status` in PowerShell or cmd.
 param(
   [Parameter(Position = 0)][string]$Command = 'menu',
   [Parameter(Position = 1)][string]$Arg1 = '',
@@ -329,6 +329,51 @@ function Get-TokenCode([string]$site, [string]$tok) {
   }
 }
 
+# One line about a database from its word in /v1/health; false when it does not take data.
+function Show-HealthLine([string]$name, [string]$state) {
+  switch ($state) {
+    'ok'      { Write-Host "    [\u2713] ${name}: \u043f\u0440\u0438\u0439\u043c\u0430\u0454 \u0434\u0430\u043d\u0456"; return $true }
+    'off'     { Write-Host "    [\u2022] ${name}: \u043d\u0435 \u043f\u0456\u0434\u043a\u043b\u044e\u0447\u0435\u043d\u0430 \u043d\u0430 \u0441\u0435\u0440\u0432\u0435\u0440\u0456"; return $true }
+    'limit'   { Write-Host "    [\u2717] ${name}: \u041d\u0415 \u043f\u0440\u0438\u0439\u043c\u0430\u0454 \u0434\u0430\u043d\u0456, \u0432\u0438\u0447\u0435\u0440\u043f\u0430\u043d\u043e \u0434\u043e\u0431\u043e\u0432\u0438\u0439 \u043b\u0456\u043c\u0456\u0442 D1 (\u0432\u0456\u0434\u043d\u043e\u0432\u0438\u0442\u044c\u0441\u044f \u043e 00:00 UTC)"; return $false }
+    'schema'  { Write-Host "    [\u2717] ${name}: \u041d\u0415 \u043f\u0440\u0438\u0439\u043c\u0430\u0454 \u0434\u0430\u043d\u0456, \u0431\u0440\u0430\u043a\u0443\u0454 \u0442\u0430\u0431\u043b\u0438\u0446\u0456 (\u043d\u0435 \u0437\u0430\u0441\u0442\u043e\u0441\u043e\u0432\u0430\u043d\u043e \u043c\u0456\u0433\u0440\u0430\u0446\u0456\u044e)"; return $false }
+    'unknown' { Write-Host "    [!] ${name}: \u043f\u0435\u0440\u0435\u0432\u0456\u0440\u0438\u0442\u0438 \u043d\u0435 \u0432\u0434\u0430\u043b\u043e\u0441\u044f"; return $false }
+    default   { Write-Host "    [\u2717] ${name}: \u041d\u0415 \u043f\u0440\u0438\u0439\u043c\u0430\u0454 \u0434\u0430\u043d\u0456 (\u043f\u043e\u043c\u0438\u043b\u043a\u0430 \u0431\u0430\u0437\u0438)"; return $false }
+  }
+}
+
+# Does the Worker answer and do its databases take data (GET /v1/health makes a trial write). True only when everything works.
+function Test-Server {
+  Write-Host '  \u041f\u0435\u0440\u0435\u0432\u0456\u0440\u043a\u0430 \u0440\u043e\u0431\u043e\u0442\u0438 \u0441\u0435\u0440\u0432\u0435\u0440\u0430:'
+  try {
+    $h = Invoke-RestMethod -Uri "$($script:site)/v1/health" -Headers @{ 'x-device-token' = $script:token; 'User-Agent' = 'modToken-cli/1.0' } -TimeoutSec 15
+  } catch {
+    $code = 0
+    if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode }
+    if ($code -eq 401) {
+      Write-Host "    [\u2713] \u0412\u043e\u0440\u043a\u0435\u0440 \u0432\u0456\u0434\u043f\u043e\u0432\u0456\u0434\u0430\u0454 ($($script:site))"
+      Write-Host '    [\u2717] \u0422\u043e\u043a\u0435\u043d \u043d\u0435\u0430\u043a\u0442\u0438\u0432\u043d\u0438\u0439 (HTTP 401): modtoken renew'
+    }
+    elseif ($code -eq 404) { Write-Host '    [!] \u0412\u043e\u0440\u043a\u0435\u0440 \u0432\u0456\u0434\u043f\u043e\u0432\u0456\u0434\u0430\u0454, \u0430\u043b\u0435 \u0439\u043e\u0433\u043e \u0432\u0435\u0440\u0441\u0456\u044f \u0449\u0435 \u043d\u0435 \u0432\u043c\u0456\u0454 \u043f\u0435\u0440\u0435\u0432\u0456\u0440\u044f\u0442\u0438 \u0431\u0430\u0437\u0443 (HTTP 404)' }
+    elseif ($code -eq 0) { Write-Host "    [\u2717] \u0412\u043e\u0440\u043a\u0435\u0440 \u043d\u0435 \u0432\u0456\u0434\u043f\u043e\u0432\u0456\u0434\u0430\u0454 ($($script:site)): \u043d\u0435\u043c\u0430\u0454 \u0437'\u0454\u0434\u043d\u0430\u043d\u043d\u044f" }
+    else { Write-Host "    [\u2717] \u0412\u043e\u0440\u043a\u0435\u0440 \u0432\u0456\u0434\u043f\u043e\u0432\u0456\u0434\u0430\u0454 \u0437 \u043f\u043e\u043c\u0438\u043b\u043a\u043e\u044e (HTTP $code)" }
+    return $false
+  }
+  if (-not $h.db) { Write-Host "    [\u2717] \u041d\u0435\u043e\u0447\u0456\u043a\u0443\u0432\u0430\u043d\u0430 \u0432\u0456\u0434\u043f\u043e\u0432\u0456\u0434\u044c \u0432\u0456\u0434 $($script:site): \u0446\u0435 \u043d\u0435 \u0441\u0435\u0440\u0432\u0435\u0440 Token Tracker?"; return $false }
+  Write-Host "    [\u2713] \u0412\u043e\u0440\u043a\u0435\u0440 \u0432\u0456\u0434\u043f\u043e\u0432\u0456\u0434\u0430\u0454 ($($script:site))"
+  $a = Show-HealthLine '\u041e\u0441\u043d\u043e\u0432\u043d\u0430 \u0431\u0430\u0437\u0430 (\u0442\u043e\u043a\u0435\u043d\u0438, \u043b\u0456\u043c\u0456\u0442\u0438)' $h.db
+  $b = Show-HealthLine '\u0411\u0430\u0437\u0430 \u043f\u043e\u0434\u0456\u0439 (\u0456\u043d\u0441\u0430\u0439\u0442\u0438)' $h.events
+  return ($a -and $b)
+}
+
+function Invoke-Check {
+  Discover-Credentials | Out-Null
+  if (-not $script:site -or -not $script:token) {
+    Write-Host '  \u0421\u0435\u0440\u0432\u0435\u0440 \u0456 \u0442\u043e\u043a\u0435\u043d \u0449\u0435 \u043d\u0435 \u043d\u0430\u043b\u0430\u0448\u0442\u043e\u0432\u0430\u043d\u0456: modtoken token <\u0441\u0430\u0439\u0442> <\u0442\u043e\u043a\u0435\u043d>'
+    return $false
+  }
+  return (Test-Server)
+}
+
 function Ask-Yes([string]$q) {
   $a = Read-Host "$q [\u0422/\u043d]"
   if ($null -eq $a) { return $false }
@@ -428,6 +473,7 @@ function Invoke-Update {
       elseif ($c -eq 401) { Write-Host "    [\u2717] ${label}: \u0442\u043e\u043a\u0435\u043d \u043d\u0435\u0430\u043a\u0442\u0438\u0432\u043d\u0438\u0439 (HTTP 401): modtoken renew" }
       else { Write-Host "    [!] ${label}: \u0441\u0435\u0440\u0432\u0435\u0440 \u043d\u0435\u0434\u043e\u0441\u0442\u0443\u043f\u043d\u0438\u0439 (HTTP $c)" }
     }
+    Test-Server | Out-Null
   }
 }
 
@@ -483,6 +529,7 @@ function Invoke-Doctor {
     } catch {
       Write-Host "    [\u2717] \u041f\u043e\u043c\u0438\u043b\u043a\u0430 \u0437\u0432'\u044f\u0437\u043a\u0443 \u0437 $($script:site)/v1/config: $($_.Exception.Message)"
     }
+    Test-Server | Out-Null
   } else {
     Write-Host '    [!] \u0421\u0435\u0440\u0432\u0435\u0440 \u0456 \u0442\u043e\u043a\u0435\u043d \u0449\u0435 \u043d\u0435 \u043d\u0430\u043b\u0430\u0448\u0442\u043e\u0432\u0430\u043d\u0456'
   }
@@ -522,7 +569,7 @@ function Show-Menu {
     Write-Host '    1) \u041e\u043d\u043e\u0432\u0438\u0442\u0438 \u0432\u0441\u0435 (\u043f\u0435\u0440\u0435\u0432\u0456\u0440\u0438\u0442\u0438 \u0442\u043e\u043a\u0435\u043d\u0438, \u043e\u043d\u043e\u0432\u0438\u0442\u0438 \u043f\u043b\u0430\u0433\u0456\u043d\u0438, \u0445\u0443\u043a\u0438, OTLP \u0456 modtoken)'
     Write-Host '    2) \u041f\u0456\u0434\u043a\u043b\u044e\u0447\u0438\u0442\u0438 / \u043d\u0430\u043b\u0430\u0448\u0442\u0443\u0432\u0430\u0442\u0438 \u0430\u0433\u0435\u043d\u0442\u0430 (\u0441\u043f\u0438\u0441\u043e\u043a \u0437\u043d\u0430\u0439\u0434\u0435\u043d\u0438\u0445 \u043d\u0430 \u041f\u041a)'
     Write-Host '    3) \u041e\u043d\u043e\u0432\u0438\u0442\u0438 \u0442\u043e\u043a\u0435\u043d (\u0432\u0441\u0442\u0430\u0432\u0438\u0442\u0438 \u043d\u043e\u0432\u0438\u0439 \u0437 \u0434\u0430\u0448\u0431\u043e\u0440\u0434\u0443 \u0439 \u0437\u0430\u0441\u0442\u043e\u0441\u0443\u0432\u0430\u0442\u0438 \u0434\u043e \u0432\u0441\u0456\u0445 \u0430\u0433\u0435\u043d\u0442\u0456\u0432)'
-    Write-Host '    4) \u0414\u0456\u0430\u0433\u043d\u043e\u0441\u0442\u0438\u043a\u0430 (doctor: \u0441\u0435\u0440\u0432\u0435\u0440, \u0432\u0435\u0440\u0441\u0456\u0457, \u0445\u0443\u043a\u0438 \u0439 \u043f\u043e\u043c\u0438\u043b\u043a\u0438)'
+    Write-Host '    4) \u0414\u0456\u0430\u0433\u043d\u043e\u0441\u0442\u0438\u043a\u0430 (doctor: \u0441\u0435\u0440\u0432\u0435\u0440, \u0431\u0430\u0437\u0438, \u0432\u0435\u0440\u0441\u0456\u0457, \u0445\u0443\u043a\u0438 \u0439 \u043f\u043e\u043c\u0438\u043b\u043a\u0438)'
     Write-Host '    5) \u0417\u043c\u0456\u043d\u0438\u0442\u0438 \u0441\u0435\u0440\u0432\u0435\u0440 (\u0441\u043a\u0438\u043d\u0443\u0442\u0438 \u0437\u0431\u0435\u0440\u0435\u0436\u0435\u043d\u0438\u0439 \u0441\u0435\u0440\u0432\u0435\u0440 \u0456 \u0442\u043e\u043a\u0435\u043d)'
     Write-Host '    0) \u0412\u0438\u0445\u0456\u0434'
     $rawChoice = Read-Host "`n  \u0412\u0430\u0448 \u0432\u0438\u0431\u0456\u0440 [1-5, 0]"
@@ -557,6 +604,7 @@ if ($Command -match '^https?://') {
     'status'  { Show-Status }
     'update'  { Invoke-Update }
     'doctor'  { Invoke-Doctor }
+    'check'   { if (-not (Invoke-Check)) { exit 1 } }
     'install' { Invoke-Install $(if ($Arg1) { $Arg1 } else { 'all' }) $Arg2 $Arg3 }
     'renew'   { Invoke-Renew $Arg1 $Arg2 }
     'token'   {
@@ -564,7 +612,7 @@ if ($Command -match '^https?://') {
       Invoke-Renew $Arg2 $Arg1
     }
     default {
-      Write-Host '\u0412\u0438\u043a\u043e\u0440\u0438\u0441\u0442\u0430\u043d\u043d\u044f: modtoken [status|update|doctor|install [all|claude|codex|antigravity]|renew [token]|token <\u0441\u0430\u0439\u0442> <\u0442\u043e\u043a\u0435\u043d>]'
+      Write-Host '\u0412\u0438\u043a\u043e\u0440\u0438\u0441\u0442\u0430\u043d\u043d\u044f: modtoken [status|update|check|doctor|install [all|claude|codex|antigravity]|renew [token]|token <\u0441\u0430\u0439\u0442> <\u0442\u043e\u043a\u0435\u043d>]'
       exit 1
     }
   }

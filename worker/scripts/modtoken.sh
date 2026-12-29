@@ -9,6 +9,7 @@
 #   modtoken status                       # show detected agents, versions, and OTLP/hook status
 #   modtoken update                       # update modtoken + all configured agents on this computer
 #   modtoken doctor                       # full diagnostics (server reachability, token, versions, hooks, last-error)
+#   modtoken check                        # does the server answer and does its database take data (exit code 0 = everything works)
 #   modtoken install [all|claude|codex|antigravity] [https://site] [token]
 #   modtoken renew [token]                # apply a NEW device token (prompts when omitted) to every agent on this computer
 #   modtoken token <https://site> <token> # same, for another site
@@ -409,6 +410,50 @@ token_http_code() {
     -H "x-device-token: $2" -H "user-agent: modToken-cli/1.0" "$1/v1/config" 2>/dev/null || echo "000"
 }
 
+# One line about a database from its word in /v1/health; returns 1 when it does not take data.
+health_line() {
+  case "$2" in
+    ok)     echo "    [✓] $1: приймає дані" ;;
+    off)    echo "    [•] $1: не підключена на сервері" ;;
+    limit)  echo "    [✗] $1: НЕ приймає дані, вичерпано добовий ліміт D1 (відновиться о 00:00 UTC)"; return 1 ;;
+    schema) echo "    [✗] $1: НЕ приймає дані, бракує таблиці (не застосовано міграцію)"; return 1 ;;
+    unknown) echo "    [!] $1: перевірити не вдалося"; return 1 ;;
+    *)      echo "    [✗] $1: НЕ приймає дані (помилка бази)"; return 1 ;;
+  esac
+}
+
+# Does the Worker answer and do its databases take data (GET /v1/health makes a trial write). Returns 0 only when everything works.
+check_server() {
+  local out code body bad=0
+  echo "  Перевірка роботи сервера:"
+  out=$(curl -s -w '\n%{http_code}' --connect-timeout 5 --max-time 15 -H "x-device-token: $TOKEN" -H "user-agent: modToken-cli/1.0" "$SITE/v1/health" 2>/dev/null)
+  code="${out##*$'\n'}"; body="${out%$'\n'*}"
+  case "$code" in
+    200) ;;
+    401) echo "    [✓] Воркер відповідає ($SITE)"; echo "    [✗] Токен неактивний (HTTP 401): modtoken renew"; return 1 ;;
+    404) echo "    [!] Воркер відповідає, але його версія ще не вміє перевіряти базу (HTTP 404)"; return 1 ;;
+    ""|000) echo "    [✗] Воркер не відповідає ($SITE): немає з'єднання"; return 1 ;;
+    *)   echo "    [✗] Воркер відповідає з помилкою (HTTP $code)"; return 1 ;;
+  esac
+  local db events
+  db=$(printf '%s' "$body" | sed -nE 's/.*"db":"([a-z]+)".*/\1/p')
+  events=$(printf '%s' "$body" | sed -nE 's/.*"events":"([a-z]+)".*/\1/p')
+  if [ -z "$db" ]; then echo "    [✗] Неочікувана відповідь від $SITE: це не сервер Token Tracker?"; return 1; fi
+  echo "    [✓] Воркер відповідає ($SITE)"
+  health_line "Основна база (токени, ліміти)" "$db" || bad=1
+  health_line "База подій (інсайти)" "$events" || bad=1
+  return "$bad"
+}
+
+cmd_check() {
+  discover_credentials >/dev/null 2>&1 || true
+  if [ -z "$SITE" ] || [ -z "$TOKEN" ]; then
+    echo "  Сервер і токен ще не налаштовані: modtoken token <сайт> <токен>"
+    return 1
+  fi
+  check_server
+}
+
 ask_yes() {
   local ans=""
   printf '%s [Т/н]: ' "$1"
@@ -527,6 +572,7 @@ TOK
       elif [ "$c" = "401" ]; then echo "    [✗] $(agent_label "$a"): токен неактивний (HTTP 401): modtoken renew"
       else echo "    [!] $(agent_label "$a"): сервер недоступний (HTTP $c)"; fi
     done
+    check_server || true
   fi
 }
 
@@ -609,6 +655,7 @@ cmd_doctor() {
       echo "    [✗] Не вдалося з'єднатися з $SITE/v1/config (HTTP $code)"
     fi
     rm -f "$body"
+    check_server || true
   else
     echo "    [!] Сервер і токен ще не налаштовані"
   fi
@@ -643,7 +690,7 @@ interactive_menu() {
     echo "    1) Оновити все (перевірити токени, оновити плагіни, хуки, OTLP і modtoken)"
     echo "    2) Підключити / налаштувати агента (список знайдених на ПК)"
     echo "    3) Оновити токен (вставити новий з дашборду й застосувати до всіх агентів)"
-    echo "    4) Діагностика (doctor: сервер, версії, хуки й помилки)"
+    echo "    4) Діагностика (doctor: сервер, бази, версії, хуки й помилки)"
     echo "    5) Змінити сервер (скинути збережений сервер і токен)"
     echo "    0) Вихід"
     printf "\n  Ваш вибір [1-5, 0]: "
@@ -674,6 +721,7 @@ case "$CMD" in
   status)  print_status ;;
   update)  cmd_update ;;
   doctor)  cmd_doctor ;;
+  check)   cmd_check ;;
   install) shift; cmd_install "${1:-all}" "${2:-}" "${3:-}" ;;
   token)
     shift
@@ -698,7 +746,7 @@ case "$CMD" in
     fi
     ;;
   *)
-    echo "Використання: modtoken [status|update|doctor|install [all|claude|codex|antigravity]|renew [токен]|token <сайт> <токен>]"
+    echo "Використання: modtoken [status|update|check|doctor|install [all|claude|codex|antigravity]|renew [токен]|token <сайт> <токен>]"
     exit 1
     ;;
 esac
